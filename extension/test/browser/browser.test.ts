@@ -6,7 +6,7 @@
 // GTY_VIEWER=browser) and GTY_BROWSER to chromium or firefox.
 
 import assert from 'node:assert/strict';
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, Server } from 'node:http';
 import { AddressInfo } from 'node:net';
@@ -56,22 +56,28 @@ interface Server_ {
   stderr: () => string;
 }
 
-/** Starts gty-browser with GTY_BROWSER_NO_LAUNCH (it prints the address). */
-async function startServer(extraEnv: Record<string, string> = {}): Promise<Server_> {
-  rmSync(out, { recursive: true, force: true });
-  mkdirSync(out);
-  const run = join(dir, 'run');
-  const proc = spawn(BIN, [], {
-    env: {
-      ...process.env,
-      GTY_BROWSER_NO_LAUNCH: '1',
-      SHELL: join(dir, 'shell'),
-      XDG_RUNTIME_DIR: run,
-      XDG_CONFIG_HOME: join(dir, 'config'),
-      ...extraEnv,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+/** The test's own daemon, shell and settings. */
+function testEnv(extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GTY_BROWSER_NO_LAUNCH: '1',
+    SHELL: join(dir, 'shell'),
+    XDG_RUNTIME_DIR: join(dir, 'run'),
+    XDG_CONFIG_HOME: join(dir, 'config'),
+    ...extraEnv,
+  };
+}
+
+/**
+ * Starts gty-browser with GTY_BROWSER_NO_LAUNCH (it prints the address).
+ * `args`: e.g. --attach; `fresh`: forget what the test shell recorded.
+ */
+async function startServer(extraEnv: Record<string, string> = {}, args: string[] = [], fresh = true): Promise<Server_> {
+  if (fresh) {
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(out);
+  }
+  const proc = spawn(BIN, args, { env: testEnv(extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
   let err = '';
   proc.stderr!.on('data', (d: Buffer) => (err += d.toString()));
   const exited = new Promise<number | null>((resolve) => proc.on('exit', (code) => resolve(code)));
@@ -113,6 +119,15 @@ async function typeLine(page: Page, text: string): Promise<void> {
   await page.locator('body').click();
   await page.keyboard.type(text, { delay: 20 });
   await page.keyboard.press('Enter');
+}
+
+/** `gty --list`: the rows under its header, as columns. */
+function listSessions(): string[][] {
+  const r = spawnSync(BIN, ['--list'], { env: testEnv(), encoding: 'utf8' });
+  assert.equal(r.status, 0, `gty --list: ${r.stderr}`);
+  const [header, ...rows] = r.stdout.trimEnd().split('\n');
+  assert.match(header, /^ID\s+STATE\s+PID\s+SIZE\s+STARTED/);
+  return rows.map((row) => row.split(/\s+/));
 }
 
 function alive(pid: number): boolean {
@@ -212,5 +227,49 @@ test(`${ENGINE}: a page on another origin cannot reach the terminal`, async () =
   } finally {
     other?.close();
     server.proc.kill();
+  }
+});
+
+test(`${ENGINE}: gty --list shows the session, and gty --attach moves it to another window`, async () => {
+  const first = await startServer();
+  let second: Server_ | undefined;
+  try {
+    const pageA = await browser.newPage();
+    await pageA.goto(first.url);
+    const pid = Number(await waitFor(join(out, 'pid')));
+    await typeLine(pageA, 'typed in the first window');
+    assert.equal(await waitFor(join(out, 'typed')), 'typed in the first window');
+
+    const before = listSessions();
+    assert.equal(before.length, 1);
+    const [id, state, shellPid] = before[0];
+    assert.equal(state, 'attached');
+    assert.equal(Number(shellPid), pid);
+
+    // Another window takes the same shell over, as `tmux attach -d` does.
+    second = await startServer({}, ['--attach', id], false);
+    assert.match(second.stderr(), new RegExp(`session ${id} .*moves here`));
+    const pageB = await browser.newPage();
+    await pageB.goto(second.url);
+    await pageB.waitForTimeout(1500);
+    await typeLine(pageB, 'typed after attaching');
+    assert.equal(await waitFor(join(out, 'again')), 'typed after attaching');
+    assert.equal(Number(readFileSync(join(out, 'pid'), 'utf8')), pid, 'the shell was not restarted');
+    assert.deepEqual(listSessions().map((r) => r.slice(0, 3)), [[id, 'attached', String(pid)]]);
+
+    // The first window no longer has it: closing that window leaves it running.
+    await pageA.close();
+    assert.equal(await within(first.exited, 20000, 'the first gty-browser exits'), 0, first.stderr());
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(alive(pid), 'the shell survived the window it moved away from');
+
+    // The window that has it ends it, as ever.
+    await pageB.close();
+    assert.equal(await within(second.exited, 20000, 'the second gty-browser exits'), 0, second.stderr());
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(!alive(pid), 'the shell was ended with the window that had it');
+  } finally {
+    first.proc.kill();
+    second?.proc.kill();
   }
 });

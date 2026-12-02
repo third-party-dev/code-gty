@@ -37,6 +37,25 @@ The clipboard is GTK's on Linux, so copy and paste work the same on X11 and on e
 
 One window holds one terminal for now.
 
+## Sessions
+
+Shells live in the session daemon that gty shares with VS Code, so a window can open a shell another window started, as tmux does:
+
+```sh
+gty --list                # or `gty ls`: every session, in VS Code, in gty or in no window
+gty --attach              # the newest session no window has
+gty --attach 939396265    # a session by its id from --list
+gty --attach vim          # or by a unique part of its title
+```
+
+```text
+ID          STATE     PID     SIZE    STARTED     WORKSPACE  TITLE         CWD
+939396265   detached  924136  111x57  40 h ago    project    bash          /home/me/src/project
+119624792   attached  110452  138x79  10 min ago  notes      vim notes.md  /home/me/notes
+```
+
+`detached` sessions are kept by the daemon with no window, such as those of a VS Code window that closed or whose extension host crashed. `--attach` also takes an `attached` session from the window that has it (like `tmux attach -d`): that window says the terminal was opened in another window. **Ghostty: Manage Sessions…** takes one back into VS Code. Closing the gty window then ends the shell, as closing any of its windows does. `--list` exits with 1 when there are no sessions, and does not start the daemon.
+
 ## Browser mode
 
 Where the system web view is missing (WebKitGTK on Linux, WebView2 on Windows), gty shows the terminal in a web browser instead, by default. It is the same terminal: the same page, settings, session code and daemon, so sessions are shared with VS Code and the app's window. On Linux it is a separate static program inside each file, so it runs where WebKitGTK and its libraries are missing; on Windows and macOS the app itself does it.
@@ -111,7 +130,7 @@ app/pack.sh target/release/gty gty-linux-x64 linux-x64 browser/target/x86_64-unk
 
 ## Not yet
 
-- Tabs and splits; a menu; a session list (Manage Sessions) to reattach VS Code's sessions.
+- Tabs and splits; a menu; a session list in the window (the command line has `--list` and `--attach`).
 - Terminal profiles (`terminal.integrated.profiles.*`): the login shell is used.
 - File links (there is no editor to open them in); web links open in the browser.
 - Running the macOS app: it builds (Docker and GitHub Actions) and GitHub Actions runs `--selftest`, but the window has not been used. It has no menu bar menus yet (so no Cmd+Q from a menu; closing the window quits).

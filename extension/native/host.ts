@@ -45,8 +45,9 @@ class NativeHost implements SessionHost {
   }
 
   open(view: WindowView): TerminalSession {
-    // A reloaded browser tab reattaches to its session.
-    const claim = boot.mode === 'browser' ? savedState()?.sessionId : undefined;
+    // A reloaded browser tab reattaches to the session it had; otherwise the
+    // window opens the session `gty --attach` named, or a new shell.
+    const claim = (boot.mode === 'browser' ? savedState()?.sessionId : undefined) ?? boot.attach ?? undefined;
     const s = new TerminalSession(this, view, this.sessions.size + 1, claim ? { claim } : {}, !!claim);
     this.sessions.add(s);
     return s;

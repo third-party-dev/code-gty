@@ -1435,3 +1435,65 @@ if __name__ == "__main__":
 
   48 pass, 8 fail
 '''
+
+'''
+  tmux inside code-gty
+
+  summary
+    PASS         da1                    attributes ['1', '2']
+    PASS         da2                    type;version;cartridge = 84;0;0
+    PASS         xtversion              terminal identifies as 'tmux 3.6a'
+    PASS         dsr                    reply '\x1b[0n'
+    PASS         cpr                    cursor at row 49, col 1
+    PASS         winsize                129x49, matches the tty's own size
+    PASS         cellsize               cell is 8x20 px
+    FAIL         decrqss                unexpected reply '\x1bP0$r\x1b\\'
+    PASS         theme_query            dark
+    UNSUPPORTED  mode2026               no reply (unsupported, disabled, or filtered)
+    PASS         mode2004               mode 2004 is reset (off)
+    PASS         mode1004               mode 1004 is reset (off)
+    UNSUPPORTED  mode2027               no reply (unsupported, disabled, or filtered)
+    PASS         mode2031               mode 2031 is reset (off)
+    UNSUPPORTED  mode1049               no reply (unsupported, disabled, or filtered)
+    PASS         osc10                  colour reported as rgb:ffff/ffff/d7d7
+    PASS         osc11                  colour reported as rgb:1212/1212/1212
+    PASS         osc12                  colour reported as rgb:ffff/d7d7/8787
+    PASS         osc4                   colour reported as rgb:cdcd/3131/3131
+    PASS         width_cjk              CJK ideograph: 2 cell(s), as expected
+    PASS         width_emoji            emoji: 2 cell(s), as expected
+    PASS         width_combining        e + combining acute: 1 cell(s), as expected
+    PASS         width_vs16             heart + VS16: 2 cell(s), as expected
+    PASS         width_flag             regional-indicator flag: 2 cell(s), as expected
+    PASS         width_zwj              ZWJ family emoji: 2 cell(s), as expected
+    PASS         width_pua              Nerd Font / Powerline glyph U+E0B6: 1 cell(s), as expected
+    PASS         sgr_basic              confirmed by user
+    PASS         sgr_256                confirmed by user
+    PASS         sgr_truecolor          confirmed by user
+    PASS         sgr_truecolor_colon    confirmed by user
+    FAIL         sgr_underline_styles   user did not observe expected behaviour
+    PASS         osc2_title             confirmed by user
+    FAIL         osc8                   user did not observe expected behaviour
+    PASS         osc7                   confirmed by user
+    PASS         osc133                 confirmed by user
+    FAIL         osc9_4                 user did not observe expected behaviour
+    FAIL         osc52                  user did not observe expected behaviour
+    UNSUPPORTED  osc52_query            no reply (unsupported, disabled, or filtered)
+    FAIL         osc9_notify            user did not observe expected behaviour
+    FAIL         osc777_notify          user did not observe expected behaviour
+    FAIL         osc99_notify           user did not observe expected behaviour
+    UNSUPPORTED  kitty_gfx_query        no reply (unsupported, disabled, or filtered)
+    FAIL         kitty_gfx_show         user did not observe expected behaviour
+    FAIL         iterm_image            user did not observe expected behaviour
+    FAIL         sixel                  user did not observe expected behaviour
+    PASS         altscreen              confirmed by user
+    PASS         decscusr               confirmed by user
+    PASS         dec_graphics           confirmed by user
+    PASS         dec_double             confirmed by user
+    PASS         bell                   confirmed by user
+    FAIL         osc66                  user did not observe expected behaviour
+    PASS         bracketed_paste        paste arrived wrapped in 200~ ... 201~ markers
+    PASS         focus_events           received focus-out and focus-in
+    PASS         mouse_sgr              SGR mouse report: button 0 at col 81, row 31
+    FAIL         kitty_keyboard         Ctrl+I arrived as a plain Tab byte: kitty keyboard protocol not active
+    UNSUPPORTED  kitty_keyboard_query   no reply (unsupported, disabled, or filtered)
+'''

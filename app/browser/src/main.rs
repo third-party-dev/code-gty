@@ -5,13 +5,14 @@
 //! (musl), it links nothing from the system. It is also the session daemon
 //! (`--server`), as the app is.
 //!
-//!   gty-browser [--browser[=PATH]]   the terminal in a web browser
+//!   gty-browser [--attach [SESSION]] [--browser[=PATH]]   the terminal in a web browser
+//!   gty-browser --list | ls          the daemon's sessions
 //!   gty-browser --server ... | --selftest | --version
 
 #[path = "../../src/assets.rs"]
 mod assets;
 
-use gty_sidecar::native::{boot, browser};
+use gty_sidecar::native::{boot, browser, sessions};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -29,8 +30,16 @@ fn main() {
             println!("gty {VERSION} (browser mode; sidecar {})", gty_sidecar::BUILD_ID);
             return;
         }
+        Some("--list") | Some("ls") if args.len() == 1 => std::process::exit(sessions::list_command()),
         _ => {}
     }
+    let attach = match sessions::attach_arg(&mut args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("gty: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = assets::load() {
         eprintln!("gty: {e}");
         std::process::exit(1);
@@ -45,8 +54,8 @@ fn main() {
         }
     };
     if let Some(other) = args.first() {
-        eprintln!("usage: gty [--browser[=PATH] | --version]  (unknown argument {other:?})");
+        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH]] | gty --list | gty --version  (unknown argument {other:?})");
         std::process::exit(2);
     }
-    std::process::exit(browser::run(VERSION, &assets::ASSETS, browser_path));
+    std::process::exit(browser::run(VERSION, &assets::ASSETS, browser_path, attach));
 }

@@ -60,8 +60,94 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (affectsWebview(e)) for (const s of this.sessions) s.pushConfig();
       }),
+      vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleOrphanScan()),
+      vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleOrphanScan()),
+      { dispose: () => clearTimeout(this.orphanTimer) },
       { dispose: () => this.dispose() },
     );
+    // A tab already on screen when this host starts may belong to a host that crashed.
+    this.scheduleOrphanScan();
+  }
+
+  // ---- tabs orphaned by an extension host restart ----------------------------
+  //
+  // When the extension host crashes, VS Code starts a new one but keeps the
+  // terminal tabs that were already open. It hands the new host only the tabs it
+  // has not drawn yet (deserializeWebviewPanel); the others stay on screen,
+  // connected to the dead host, and silently stop working. This host cannot get
+  // hold of those panels, so it replaces each one when it is shown: a new tab in
+  // the same group reclaims the session the daemon kept, and the dead one closes.
+
+  private orphanTimer: ReturnType<typeof setTimeout> | undefined;
+  private adopting = false;
+
+  /** Waits for VS Code to revive the tabs it can (deserializeWebviewPanel) before looking. */
+  private scheduleOrphanScan(delayMs = 2000): void {
+    if (this.closing) return;
+    clearTimeout(this.orphanTimer);
+    this.orphanTimer = setTimeout(() => void this.adoptOrphans(), delayMs);
+  }
+
+  /** The group's visible tab, when it is a terminal tab that no panel of this host owns. */
+  private orphanIn(group: vscode.TabGroup): vscode.Tab | undefined {
+    const tab = group.activeTab;
+    if (!(tab?.input instanceof vscode.TabInputWebview) || !tab.input.viewType.endsWith(VIEW_TYPE)) return undefined;
+    const owned = this.all.some((s) => {
+      try {
+        return s.panel.visible && s.panel.viewColumn === group.viewColumn;
+      } catch {
+        return false; // disposed
+      }
+    });
+    return owned ? undefined : tab;
+  }
+
+  private async adoptOrphans(): Promise<void> {
+    if (this.closing || this.adopting || !vscode.workspace.isTrusted) return;
+    this.adopting = true;
+    try {
+      for (const group of vscode.window.tabGroups.all) {
+        const tab = this.orphanIn(group);
+        if (tab) await this.adopt(tab, group);
+      }
+    } catch (e) {
+      this.log.error(`Reopening orphaned terminal tabs failed: ${(e as Error).message}`);
+    } finally {
+      this.adopting = false;
+    }
+  }
+
+  private async adopt(tab: vscode.Tab, group: vscode.TabGroup): Promise<void> {
+    let info: SessionInfo | undefined;
+    if (this.persistentSessions) {
+      try {
+        info = this.sessionForTab(tab.label, await this.listSessions());
+      } catch (e) {
+        this.log.warn(`Could not list kept sessions: ${(e as Error).message}`);
+      }
+    }
+    // Revived meanwhile, or closed or switched away from by the user.
+    const dead = this.orphanIn(group);
+    if (dead?.label !== tab.label) return;
+    this.log.warn(`Tab "${tab.label}" lost its extension host; reopening it${info ? ` with session ${info.id}` : ' with a new shell'}`);
+    // The new tab first: closing the group's only tab would close the group.
+    const preserveFocus = !group.isActive;
+    if (info) this.attach(info, group.viewColumn, preserveFocus);
+    else this.create({}, group.viewColumn, preserveFocus);
+    await vscode.window.tabGroups.close(dead, true);
+  }
+
+  /**
+   * The kept session a dead tab showed: one no window owns, preferring one
+   * with the tab's title, then one from this workspace, then the newest.
+   */
+  private sessionForTab(label: string, list: SessionInfo[]): SessionInfo | undefined {
+    const taken = new Set(this.all.map((s) => s.id));
+    const here = vscode.workspace.name;
+    const score = (i: SessionInfo) => Number((i.meta?.name ?? i.meta?.title) === label) * 2 + Number(i.meta?.workspace === here);
+    return list
+      .filter((i) => !i.exited && !i.attached && !taken.has(i.id))
+      .sort((a, b) => score(b) - score(a) || b.created - a.created)[0];
   }
 
   // ---- SessionHost -------------------------------------------------------
@@ -224,7 +310,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
   }
 
   /** Opens a kept session in this window, taking it from whichever window has it. */
-  attach(info: SessionInfo): TerminalSession | undefined {
+  attach(info: SessionInfo, column: vscode.ViewColumn = vscode.ViewColumn.Active, preserveFocus = false): TerminalSession | undefined {
     const here = this.all.find((s) => s.id === info.id && !s.isExited);
     if (here) {
       here.panel.reveal(undefined, false);
@@ -232,7 +318,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     }
     const number = this.nextNumber();
     const title = info.meta?.name ?? info.meta?.title ?? `Ghostty ${number}`;
-    const panel = this.createPanel(title, vscode.ViewColumn.Active);
+    const panel = this.createPanel(title, column, preserveFocus);
     const s = new TerminalSession(this, panel, number, { cwd: info.meta?.cwd, name: info.meta?.name, claim: info.id }, true);
     this.track(s);
     return s;

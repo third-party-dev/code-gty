@@ -20,7 +20,7 @@ mod clipboard;
 #[cfg(all(windows, target_env = "gnu"))]
 mod webview2_loader;
 
-use gty_sidecar::native::{boot, bridge, browser, Viewer};
+use gty_sidecar::native::{boot, bridge, browser, sessions, Viewer};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -67,11 +67,23 @@ fn main() {
         // The session daemon, and the sidecar's other modes.
         Some("--server") | Some("--selftest") => std::process::exit(gty_sidecar::run_cli(&args)),
         Some("--version") => {
+            parent_console();
             println!("gty {VERSION} (sidecar {})", gty_sidecar::BUILD_ID);
             return;
         }
+        Some("--list") | Some("ls") if args.len() == 1 => {
+            parent_console();
+            std::process::exit(sessions::list_command())
+        }
         _ => {}
     }
+    let attach = match sessions::attach_arg(&mut args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("gty: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = assets::load() {
         eprintln!("gty: {e}");
         std::process::exit(1);
@@ -86,7 +98,7 @@ fn main() {
         }
     };
     if let Some(other) = args.first() {
-        eprintln!("usage: gty [--browser[=PATH] | --webview | --version]  (unknown argument {other:?})");
+        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH] | --webview] | gty --list | gty --version  (unknown argument {other:?})");
         std::process::exit(2);
     }
     let in_browser = match viewer {
@@ -95,11 +107,25 @@ fn main() {
         Viewer::Auto => !webview_available(),
     };
     if in_browser {
-        std::process::exit(browser::run(VERSION, &assets::ASSETS, browser_path));
+        std::process::exit(browser::run(VERSION, &assets::ASSETS, browser_path, attach));
     }
-    if let Err(e) = run() {
+    if let Err(e) = run(attach) {
         eprintln!("gty: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Windows: a GUI program has no console of its own, so the commands that
+/// only print write to the console gty was started from, if any.
+fn parent_console() {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: a plain Win32 call; without a parent console it fails and output goes nowhere, as before.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
 }
 
@@ -126,14 +152,15 @@ fn webview_available() -> bool {
     true
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// The app's window; `attach`: the session to open instead of a new shell.
+fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     // The daemon gets libghostty-vt and the shells their integration
     // scripts, unpacked next to its socket (private to this user).
     let prepared = boot::prepare(VERSION, &assets::ASSETS)?;
     #[cfg(all(windows, target_env = "gnu"))]
     webview2_loader::set_dir(prepared.unpacked.clone());
     let bridge = bridge::start(prepared.daemon.clone())?;
-    let boot_data = boot::boot(&bridge.url, VERSION, &prepared.shell_integration, boot::Mode::WebView);
+    let boot_data = boot::boot(&bridge.url, VERSION, &prepared.shell_integration, boot::Mode::WebView, attach);
     // JSON is valid JavaScript, so this cannot inject anything.
     let init = format!("window.__GTY_BOOT__ = {boot_data};");
 

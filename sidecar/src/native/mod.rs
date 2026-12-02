@@ -8,6 +8,7 @@
 //!   links and notifications
 //! - browser, http, launch: browser mode (PLAN-browser-support.md)
 //! - page: the page's files as the Linux launcher carries them (app/pack.sh)
+//! - sessions: `gty --list` and `gty --attach`
 
 pub mod boot;
 pub mod bridge;
@@ -16,5 +17,6 @@ pub mod client;
 mod http;
 pub mod launch;
 pub mod page;
+pub mod sessions;
 
 pub use boot::{Asset, Assets, Viewer};

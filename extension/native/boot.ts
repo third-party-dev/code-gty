@@ -21,6 +21,8 @@ export interface Boot {
   /** The settings file's contents: VS Code's keys, e.g. "terminal.integrated.fontSize". */
   settings: Record<string, unknown>;
   settingsFile: string;
+  /** `gty --attach`: the daemon session to open instead of a new shell. */
+  attach?: number | null;
 }
 
 /** Set by loadBoot(), before the host starts. */

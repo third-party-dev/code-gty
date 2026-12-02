@@ -75,6 +75,13 @@ impl Conn {
             Conn::Tcp(s) => Conn::Tcp(s.try_clone()?),
         })
     }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Conn::Unix(s) => s.set_read_timeout(d),
+            Conn::Tcp(s) => s.set_read_timeout(d),
+        }
+    }
     pub fn shutdown(&self) {
         let _ = match self {
             #[cfg(unix)]
@@ -199,6 +206,29 @@ impl Daemon {
             thread::sleep(Duration::from_millis(50));
         }
         Err(io::Error::other(format!("the sidecar daemon did not start: {last} (see {})", log_path.display())))
+    }
+}
+
+/// Connects to the daemon if one is running in `dir`; never starts one.
+pub fn connect_running(dir: &Path) -> Option<Conn> {
+    connect(&read_state(dir)?).ok()
+}
+
+/// The daemon's sessions (the `sessions` reply to `list`): a JSON array, as
+/// Manage Sessions gets it.
+pub fn list(conn: &mut Conn) -> io::Result<serde_json::Value> {
+    let mut frame = Vec::with_capacity(9);
+    crate::protocol::Frame::new(kind::LIST, 0, Vec::new()).encode_into(&mut frame);
+    conn.write_all(&frame)?;
+    conn.flush()?;
+    conn.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // The daemon says hello first; anything else before the reply is not ours.
+    loop {
+        match crate::protocol::read_frame(conn)? {
+            Some(f) if f.kind == kind::SESSIONS => return serde_json::from_slice(&f.payload).map_err(io::Error::other),
+            Some(_) => {}
+            None => return Err(io::Error::other("the daemon closed the connection (refused?)")),
+        }
     }
 }
 

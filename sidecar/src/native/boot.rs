@@ -114,8 +114,9 @@ pub enum Mode {
 }
 
 /// The page's start-up data (native/boot.ts): the bridge's address, and
-/// what the session code needs to start a shell.
-pub fn boot(ws: &str, version: &str, shell_integration: &Path, mode: Mode) -> Value {
+/// what the session code needs to start a shell, or the session to claim
+/// instead (`gty --attach`).
+pub fn boot(ws: &str, version: &str, shell_integration: &Path, mode: Mode, attach: Option<u32>) -> Value {
     let settings_path = settings_file();
     let (os, node_platform) = os_names();
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
@@ -132,6 +133,7 @@ pub fn boot(ws: &str, version: &str, shell_integration: &Path, mode: Mode) -> Va
         "shellIntegrationDir": shell_integration,
         "settings": read_settings(&settings_path),
         "settingsFile": settings_path,
+        "attach": attach,
     })
 }
 

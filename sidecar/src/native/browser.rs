@@ -98,9 +98,10 @@ fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboar
 }
 
 /// Runs browser mode until the page is gone. `browser`: the browser asked
-/// for (otherwise the default one). Returns the exit code.
-pub fn run(version: &str, assets: &'static Assets, browser: Option<String>) -> i32 {
-    match serve(version, assets, browser) {
+/// for (otherwise the default one); `attach`: the session to open
+/// (`gty --attach`) instead of a new shell. Returns the exit code.
+pub fn run(version: &str, assets: &'static Assets, browser: Option<String>, attach: Option<u32>) -> i32 {
+    match serve(version, assets, browser, attach) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("gty: {e}");
@@ -109,7 +110,7 @@ pub fn run(version: &str, assets: &'static Assets, browser: Option<String>) -> i
     }
 }
 
-fn serve(version: &str, assets: &'static Assets, browser: Option<String>) -> io::Result<i32> {
+fn serve(version: &str, assets: &'static Assets, browser: Option<String>, attach: Option<u32>) -> io::Result<i32> {
     // Find the browser before starting anything.
     let no_launch = std::env::var_os("GTY_BROWSER_NO_LAUNCH").is_some();
     let chosen = if no_launch { None } else { launch::find(browser.as_deref()) };
@@ -128,7 +129,7 @@ fn serve(version: &str, assets: &'static Assets, browser: Option<String>) -> io:
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
     let boot_json: Arc<Vec<u8>> =
-        Arc::new(boot::boot(&format!("ws://127.0.0.1:{port}/ws"), version, &prepared.shell_integration, Mode::Browser).to_string().into_bytes());
+        Arc::new(boot::boot(&format!("ws://127.0.0.1:{port}/ws"), version, &prepared.shell_integration, Mode::Browser, attach).to_string().into_bytes());
     let life = Arc::new(Life::default());
 
     {
@@ -180,7 +181,14 @@ fn serve(version: &str, assets: &'static Assets, browser: Option<String>) -> io:
     // closing a terminal window ends its shell.
     if !sessions.is_empty() {
         if let Ok(mut conn) = prepared.daemon.connect() {
-            for id in sessions {
+            // Not one another window has taken since (gty --attach, Manage
+            // Sessions): this page is gone, so a session still owned is theirs.
+            let taken: BTreeSet<u32> = super::client::list(&mut conn)
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<super::sessions::Session>>(v).ok())
+                .map(|l| l.into_iter().filter(|s| s.attached).map(|s| s.id).collect())
+                .unwrap_or_default();
+            for id in sessions.difference(&taken).copied() {
                 let _ = super::client::kill(&mut conn, id);
             }
             thread::sleep(Duration::from_millis(100));

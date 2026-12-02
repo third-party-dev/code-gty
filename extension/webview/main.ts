@@ -134,6 +134,8 @@ themeObserver.observe(document.body, { attributes: true, attributeFilter: ['clas
 
 // ---- keyboard ---------------------------------------------------------------------
 
+const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'AltGraph', 'Meta', 'OS', 'Hyper', 'Super', 'CapsLock', 'NumLock', 'Fn']);
+
 function sendToWorkbench(e: KeyboardEvent): boolean {
   toWorkbench.add(e);
   return true;
@@ -162,7 +164,9 @@ function keyFilter(e: KeyboardEvent): boolean {
   const fullScreen = !!config?.fullScreenPassThroughKeys && !!t.mirror?.altScreen;
 
   if (chordPending) {
-    chordPending = false;
+    // Pressing Ctrl again for the second key (Ctrl+K Ctrl+Left) sends a bare
+    // Control keydown first; the workbench ignores it, so the chord stays open.
+    if (!MODIFIER_KEYS.has(e.key)) chordPending = false;
     return sendToWorkbench(e);
   }
 

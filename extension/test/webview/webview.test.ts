@@ -589,3 +589,24 @@ test('Kitty Unicode placeholder cells (as tmux uses) show the image, not glyphs'
   assert.doesNotMatch(r.text, /\u{10EEEE}/u, 'placeholders are not text');
   await page.close();
 });
+
+test('a Ctrl+K chord reaches the workbench even when Ctrl is pressed again for the second key', async () => {
+  const { defaultPassThrough } = await import('../../src/shared/keys');
+  const page = await openTerminal({ passThroughKeys: defaultPassThrough('linux', false) });
+  await page.locator('#terminal').click();
+  await clearSent(page);
+  await page.evaluate(() => ((window as any).__windowKeys = []));
+  // Ctrl+K, release Ctrl, then Ctrl+Left: the bare Control keydown must not end the chord.
+  await page.keyboard.press('Control+k');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.up('Control');
+  await page.waitForTimeout(50);
+  assert.deepEqual(await inputs(page), [], 'neither key may reach the shell');
+  assert.deepEqual(await page.evaluate(() => (window as any).__windowKeys), ['k', 'Control', 'ArrowLeft']);
+  // The chord is over: the next key goes to the shell again.
+  await page.keyboard.press('Control+e');
+  await page.waitForFunction(() => (window as any).__sent.some((m: Sent) => m.type === 'input'));
+  assert.deepEqual(await inputs(page), ['\x05']);
+  await page.close();
+});
