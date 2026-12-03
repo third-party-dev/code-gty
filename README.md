@@ -111,10 +111,10 @@ A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflow
 
    ```sh
    # package.json by hand (npm version would rewrite its compact layout), then its lock file:
-   sed -i '0,/"version": ".*"/s//"version": "0.2.0"/' extension/package.json
+   sed -i '0,/"version": ".*"/s//"version": "0.3.0"/' extension/package.json
    (cd extension && npm install --package-lock-only --ignore-scripts)
-   sed -i 's/^version = ".*"/version = "0.2.0"/' app/Cargo.toml app/browser/Cargo.toml sidecar/Cargo.toml
-   sed -i 's/^ARG BUILD_ID=.*/ARG BUILD_ID=0.2.0/' Dockerfile        # the build id in --version and the unpack directory
+   sed -i 's/^version = ".*"/version = "0.3.0"/' app/Cargo.toml app/browser/Cargo.toml sidecar/Cargo.toml
+   sed -i 's/^ARG BUILD_ID=.*/ARG BUILD_ID=0.3.0/' Dockerfile        # the build id in --version and the unpack directory
    (cd sidecar && cargo update -p gty-sidecar --offline)
    (cd app && cargo update -p gty -p gty-sidecar --offline)
    (cd app/browser && cargo update -p gty-browser -p gty-sidecar --offline)
@@ -128,8 +128,8 @@ A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflow
 
    ```sh
    git fetch origin publish
-   git tag -a v0.2.0 -m "code-gty 0.2.0" origin/publish
-   git push origin v0.2.0
+   git tag -a v0.3.0 -m "code-gty 0.3.0" origin/publish
+   git push origin v0.3.0
    ```
 
 5. `release.yml` then:
@@ -145,7 +145,7 @@ A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflow
 - **Before the publish job:** fix it on `main`, bring it to `publish`, then delete the draft release and the tag and tag again:
 
   ```sh
-  git push --delete origin v0.2.0 && git tag -d v0.2.0
+  git push --delete origin v0.3.0 && git tag -d v0.3.0
   ```
 
 - **After publishing to a marketplace:** a version cannot be published twice to either marketplace, so release the fix as the next patch version. If only one of them failed (Open VSX after the Marketplace succeeded, say), publish to that one from a local machine with the VSIXes from the run, `npx --yes ovsx@1.3.0 publish code-gty-*.vsix`, because re-running the job would fail on the one already done.

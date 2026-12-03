@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "gty"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "gtk",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "gty-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "flate2",
