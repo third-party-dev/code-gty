@@ -33,7 +33,8 @@
     "virtualWorkspaces": false
   },
   "activationEvents": [
-    "onWebviewPanel:codeGty.terminal"
+    "onWebviewPanel:codeGty.terminal",
+    "onStartupFinished"
   ],
   "contributes": {
     "commands": [
