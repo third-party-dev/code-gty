@@ -297,6 +297,37 @@
     }
   };
 
+  // src/shared/fonts.ts
+  var GENERIC = /* @__PURE__ */ new Set([
+    "serif",
+    "sans-serif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "system-ui",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+    "emoji",
+    "math",
+    "fangsong"
+  ]);
+  function namedFamilies(list) {
+    const out = [];
+    for (const m of list.matchAll(/\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,]+)\s*(?:,|$)/g)) {
+      let name2 = m[1].trim();
+      const quoted = /^(["']).*\1$/s.test(name2);
+      if (quoted) name2 = name2.slice(1, -1).replace(/\\(.)/g, "$1");
+      else name2 = name2.replace(/\s+/g, " ");
+      if (name2 && (quoted || !GENERIC.has(name2.toLowerCase()))) out.push(name2);
+    }
+    return out;
+  }
+  function quoteFamily(name2) {
+    return `"${name2.replace(/["\\]/g, "\\$&")}"`;
+  }
+
   // vt/layout.generated.ts
   var LAYOUT = {
     "version": "1.0.2",
@@ -6311,6 +6342,25 @@
     const loads = styles.map((s) => document.fonts.load(`${s}${cfg.fontSize}px ${cfg.fontFamily}`, "M"));
     const timeout = new Promise((resolve) => setTimeout(resolve, 3e3));
     await Promise.race([Promise.allSettled(loads), timeout]);
+    checkFonts(cfg);
+  }
+  function fontAvailable(family, weight) {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return true;
+    const sample = "mmmmmmmmmmlli10OQ@#WMgjy";
+    for (const generic of ["monospace", "serif", "sans-serif"]) {
+      ctx.font = `${weight} 72px ${generic}`;
+      const fallback = ctx.measureText(sample).width;
+      ctx.font = `${weight} 72px ${quoteFamily(family)}, ${generic}`;
+      if (ctx.measureText(sample).width !== fallback) return true;
+    }
+    return false;
+  }
+  function checkFonts(cfg) {
+    const families = namedFamilies(cfg.fontFamily);
+    if (families.length === 0 || families.some((f) => fontAvailable(f, cfg.fontWeight))) return;
+    log("warn", `no font in ${JSON.stringify(cfg.fontFamily)} is available; drawing with a generic font`);
+    post({ type: "fontMissing", fontFamily: cfg.fontFamily });
   }
   function termOptions(cfg) {
     return {
@@ -7533,6 +7583,8 @@
         return typeof o.focused === "boolean" ? { type: "focusChanged", focused: o.focused } : void 0;
       case "theme":
         return rgb(o.foreground) && rgb(o.background) && rgb(o.cursor) && Array.isArray(o.palette) && o.palette.length === 16 && o.palette.every(rgb) ? { type: "theme", foreground: o.foreground, background: o.background, cursor: o.cursor, palette: o.palette } : void 0;
+      case "fontMissing":
+        return str(o.fontFamily, 1e3) ? { type: "fontMissing", fontFamily: o.fontFamily } : void 0;
       case "log":
         return (o.level === "info" || o.level === "warn" || o.level === "error") && str(o.message, 1e4) ? { type: "log", level: o.level, message: o.message } : void 0;
       default:
@@ -7540,7 +7592,60 @@
     }
   }
 
+  // src/core/config.ts
+  var BUNDLED_FONT = "'IosevkaTerm Nerd Font Mono', monospace";
+  var BUNDLED_FAMILIES = ["IosevkaTerm Nerd Font Mono", "JetBrainsMono Nerd Font Mono"];
+  function buildWebviewConfig(read, platform) {
+    const reader = (section2) => ({
+      get: (key2, fallback) => read(section2, key2) ?? fallback
+    });
+    const t = reader("terminal.integrated");
+    const g = reader("codeGty");
+    const editor = reader("editor");
+    const sendKeys = t.get("sendKeybindingsToShell", false);
+    const cursor = t.get("cursorStyle", "block");
+    const gtyFont = g.get("fontFamily");
+    const fontFamily = gtyFont === null ? t.get("fontFamily") || editor.get("fontFamily") || BUNDLED_FONT : gtyFont?.trim() || BUNDLED_FONT;
+    const rightClickDefault = platform === "windows" ? "copyPaste" : platform === "mac" ? "selectWord" : "default";
+    const weight = (v, fallback) => typeof v === "number" ? String(v) : typeof v === "string" && /^(normal|bold|[1-9]00)$/.test(v) ? v : fallback;
+    return {
+      fontFamily,
+      fontSize: g.get("fontSize") || t.get("fontSize") || editor.get("fontSize") || 14,
+      lineHeight: clamp(t.get("lineHeight", 1), 1, 3),
+      letterSpacing: clamp(t.get("letterSpacing", 0), -5, 20),
+      fontWeight: weight(t.get("fontWeight"), "normal"),
+      fontWeightBold: weight(t.get("fontWeightBold"), "bold"),
+      cursorStyle: cursor === "line" ? "bar" : cursor === "underline" ? "underline" : "block",
+      cursorBlink: t.get("cursorBlinking", false),
+      cursorWidth: clamp(t.get("cursorWidth", 1), 1, 10),
+      scrollback: clamp(t.get("scrollback", 1e3), 0, 1e6),
+      drawBoldTextInBrightColors: t.get("drawBoldTextInBrightColors", true),
+      minimumContrastRatio: clamp(t.get("minimumContrastRatio", 4.5), 1, 21),
+      customGlyphs: t.get("customGlyphs", true),
+      wordSeparators: t.get("wordSeparators", " ()[]{}',\"`\u2500\u2018\u2019\u201C\u201D|"),
+      kittyKeyboard: g.get("kittyKeyboard", true),
+      images: g.get("images", true),
+      copyOnSelection: t.get("copyOnSelection", false),
+      rightClickBehavior: t.get("rightClickBehavior") ?? rightClickDefault,
+      macOptionIsMeta: t.get("macOptionIsMeta", false),
+      enableBell: t.get("enableBell", false) || t.get("enableVisualBell", false),
+      passThroughKeys: [...defaultPassThrough(platform, sendKeys), ...g.get("passThroughKeys", [])],
+      fullScreenPassThroughKeys: g.get("keysToFullScreenPrograms", true) ? [...fullScreenPassThrough(platform), ...g.get("passThroughKeys", [])] : void 0,
+      shellKeys: g.get("shellKeys", []),
+      sendKeybindingsToShell: sendKeys,
+      allowChords: t.get("allowChords", true),
+      linkModifier: editor.get("multiCursorModifier") === "ctrlCmd" ? "alt" : "ctrlCmd",
+      colors: g.get("colors", {}),
+      platform,
+      accessibility: editor.get("accessibilitySupport") === "on"
+    };
+  }
+  function clamp(v, lo, hi) {
+    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
+  }
+
   // src/core/session.ts
+  var warnedFonts = /* @__PURE__ */ new Set();
   var encoder = new TextEncoder();
   function sanitize(s, max = 200) {
     return s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, max);
@@ -7746,10 +7851,24 @@
         case "reattach":
           if (this.engine) this.attachWebview();
           break;
+        case "fontMissing":
+          this.warnFontMissing(msg.fontFamily);
+          break;
         case "log":
           this.host.log[msg.level](`[webview ${this.number}] ${msg.message}`);
           break;
       }
+    }
+    /** The page could draw none of the configured fonts and uses a generic one. */
+    warnFontMissing(fontFamily) {
+      if (warnedFonts.has(fontFamily)) return;
+      warnedFonts.add(fontFamily);
+      const bundled = BUNDLED_FAMILIES.map((f) => `'${f}'`).join(" and ");
+      void this.platform.showMessage(
+        "warning",
+        `None of the terminal's fonts (${fontFamily}) is available where the terminal is shown, so it uses a generic monospace font. In a browser (code-server, or gty's browser mode), only fonts installed on the machine running the browser can be used, and some browsers hide fonts you installed yourself. The bundled fonts, ${bundled}, work everywhere: set codeGty.fontFamily to one of them.`,
+        {}
+      );
     }
     metrics = { cellWidth: 9, cellHeight: 18 };
     /** The text area in pixels, as programs read it from the PTY (TIOCGWINSZ). */
@@ -8958,57 +9077,6 @@ ${this.stderrTail.trim()}` : reason;
       }
     }
     return { shell, env, cwd: dir, shellIntegration };
-  }
-
-  // src/core/config.ts
-  var BUNDLED_FONT = "'IosevkaTerm Nerd Font Mono', monospace";
-  function buildWebviewConfig(read, platform) {
-    const reader = (section2) => ({
-      get: (key2, fallback) => read(section2, key2) ?? fallback
-    });
-    const t = reader("terminal.integrated");
-    const g = reader("codeGty");
-    const editor = reader("editor");
-    const sendKeys = t.get("sendKeybindingsToShell", false);
-    const cursor = t.get("cursorStyle", "block");
-    const gtyFont = g.get("fontFamily");
-    const fontFamily = gtyFont === null ? t.get("fontFamily") || editor.get("fontFamily") || BUNDLED_FONT : gtyFont?.trim() || BUNDLED_FONT;
-    const rightClickDefault = platform === "windows" ? "copyPaste" : platform === "mac" ? "selectWord" : "default";
-    const weight = (v, fallback) => typeof v === "number" ? String(v) : typeof v === "string" && /^(normal|bold|[1-9]00)$/.test(v) ? v : fallback;
-    return {
-      fontFamily,
-      fontSize: g.get("fontSize") || t.get("fontSize") || editor.get("fontSize") || 14,
-      lineHeight: clamp(t.get("lineHeight", 1), 1, 3),
-      letterSpacing: clamp(t.get("letterSpacing", 0), -5, 20),
-      fontWeight: weight(t.get("fontWeight"), "normal"),
-      fontWeightBold: weight(t.get("fontWeightBold"), "bold"),
-      cursorStyle: cursor === "line" ? "bar" : cursor === "underline" ? "underline" : "block",
-      cursorBlink: t.get("cursorBlinking", false),
-      cursorWidth: clamp(t.get("cursorWidth", 1), 1, 10),
-      scrollback: clamp(t.get("scrollback", 1e3), 0, 1e6),
-      drawBoldTextInBrightColors: t.get("drawBoldTextInBrightColors", true),
-      minimumContrastRatio: clamp(t.get("minimumContrastRatio", 4.5), 1, 21),
-      customGlyphs: t.get("customGlyphs", true),
-      wordSeparators: t.get("wordSeparators", " ()[]{}',\"`\u2500\u2018\u2019\u201C\u201D|"),
-      kittyKeyboard: g.get("kittyKeyboard", true),
-      images: g.get("images", true),
-      copyOnSelection: t.get("copyOnSelection", false),
-      rightClickBehavior: t.get("rightClickBehavior") ?? rightClickDefault,
-      macOptionIsMeta: t.get("macOptionIsMeta", false),
-      enableBell: t.get("enableBell", false) || t.get("enableVisualBell", false),
-      passThroughKeys: [...defaultPassThrough(platform, sendKeys), ...g.get("passThroughKeys", [])],
-      fullScreenPassThroughKeys: g.get("keysToFullScreenPrograms", true) ? [...fullScreenPassThrough(platform), ...g.get("passThroughKeys", [])] : void 0,
-      shellKeys: g.get("shellKeys", []),
-      sendKeybindingsToShell: sendKeys,
-      allowChords: t.get("allowChords", true),
-      linkModifier: editor.get("multiCursorModifier") === "ctrlCmd" ? "alt" : "ctrlCmd",
-      colors: g.get("colors", {}),
-      platform,
-      accessibility: editor.get("accessibilitySupport") === "on"
-    };
-  }
-  function clamp(v, lo, hi) {
-    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
   }
 
   // native/ui.ts

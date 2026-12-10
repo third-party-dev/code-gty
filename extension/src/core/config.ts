@@ -7,6 +7,8 @@ import type { WebviewConfig } from '../shared/messages';
 
 /** Bundled in media/fonts and declared in media/webview.css. Keep in sync with package.json. */
 export const BUNDLED_FONT = "'IosevkaTerm Nerd Font Mono', monospace";
+/** Families the page always has, wherever it runs (the default first). */
+export const BUNDLED_FAMILIES = ['IosevkaTerm Nerd Font Mono', 'JetBrainsMono Nerd Font Mono'];
 
 export type SettingsSection = 'terminal.integrated' | 'codeGty' | 'editor';
 

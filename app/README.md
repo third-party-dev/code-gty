@@ -98,6 +98,8 @@ The viewer is chosen by `gty.viewer` in the settings file, `GTY_VIEWER`, or the 
 
 `gty.viewer` and `gty.browser` choose the viewer (see Browser mode).
 
+`codeGty.fontFamily` picks the font: the bundled `"'IosevkaTerm Nerd Font Mono', monospace"` (the default) or `"'JetBrainsMono Nerd Font Mono', monospace"`, or any font installed on the machine, by name. In browser mode, the font must be installed where the browser runs, and some browsers hide fonts you installed yourself; when no font named can be drawn, gty says so and uses a generic monospace font.
+
 Settings are read at start. The colour theme follows the system's light or dark mode (VS Code's Dark Modern and Light Modern colours); `codeGty.colors` overrides it.
 
 ## How it fits together

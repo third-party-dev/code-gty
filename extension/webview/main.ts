@@ -4,6 +4,7 @@
 
 import { KeyEventLike, KeyMatcher, matches, parseKey } from '../src/shared/keys';
 import type { HostToWebview, PersistedState, WebviewConfig, WebviewToHost } from '../src/shared/messages';
+import { namedFamilies, quoteFamily } from '../src/shared/fonts';
 import { Vt } from '../vt/core';
 import { loadVt } from '../vt/loader';
 import { GtyTerminal, TermOptions } from '../term/terminal';
@@ -56,6 +57,39 @@ async function loadFonts(cfg: WebviewConfig): Promise<void> {
   const loads = styles.map((s) => document.fonts.load(`${s}${cfg.fontSize}px ${cfg.fontFamily}`, 'M'));
   const timeout = new Promise<void>((resolve) => setTimeout(resolve, 3000));
   await Promise.race([Promise.allSettled(loads), timeout]);
+  checkFonts(cfg);
+}
+
+/**
+ * Whether the page can draw `family`: text in it measures differently from
+ * every generic fallback. (document.fonts.check() cannot tell: it says yes to
+ * a font that is not installed.)
+ */
+function fontAvailable(family: string, weight: string): boolean {
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (!ctx) return true;
+  const sample = 'mmmmmmmmmmlli10OQ@#WMgjy';
+  for (const generic of ['monospace', 'serif', 'sans-serif']) {
+    ctx.font = `${weight} 72px ${generic}`;
+    const fallback = ctx.measureText(sample).width;
+    ctx.font = `${weight} 72px ${quoteFamily(family)}, ${generic}`;
+    if (ctx.measureText(sample).width !== fallback) return true;
+  }
+  return false;
+}
+
+/**
+ * Tells the host when none of the fonts the settings name can be drawn here,
+ * so the terminal has fallen back to a generic font. Typical in a browser
+ * (code-server, gty's browser mode): a font installed where VS Code or gty
+ * runs is not on the machine running the browser, and some browsers (Safari,
+ * Firefox with fingerprinting protection) hide fonts the user installed.
+ */
+function checkFonts(cfg: WebviewConfig): void {
+  const families = namedFamilies(cfg.fontFamily);
+  if (families.length === 0 || families.some((f) => fontAvailable(f, cfg.fontWeight))) return;
+  log('warn', `no font in ${JSON.stringify(cfg.fontFamily)} is available; drawing with a generic font`);
+  post({ type: 'fontMissing', fontFamily: cfg.fontFamily });
 }
 
 function termOptions(cfg: WebviewConfig): TermOptions {

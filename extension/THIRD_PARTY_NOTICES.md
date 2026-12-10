@@ -52,3 +52,10 @@ Iosevka by Renzhi Li (https://github.com/be5invis/iosevka), patched with the Ner
 
 - Iosevka: Copyright (c) 2015-2023, Renzhi Li. SIL Open Font License, Version 1.1, with no Reserved Font Name. Full licence in `media/fonts/IosevkaTerm-LICENSE.md`.
 - Nerd Fonts: patched fonts are licensed under the SIL Open Font License, Version 1.1; the Nerd Fonts `LICENSE` at v3.4.0 is in `media/fonts/NerdFonts-LICENSE.md`, and the licences of the individual icon sets are listed in https://github.com/ryanoasis/nerd-fonts/blob/v3.4.0/license-audit.md.
+
+## JetBrainsMono Nerd Font Mono 3.4.0 (media/fonts/JetBrainsMonoNerdFontMono-*.woff2)
+
+JetBrains Mono by JetBrains (https://github.com/JetBrains/JetBrainsMono), patched with the Nerd Fonts icons by Nerd Fonts (https://github.com/ryanoasis/nerd-fonts). `JetBrainsMonoNerdFontMono-{Regular,Bold,Italic,BoldItalic}.ttf` from the v3.4.0 `JetBrainsMono.zip`, complete and unmodified apart from lossless conversion to WOFF2 by `scripts/build-fonts.sh`.
+
+- JetBrains Mono: Copyright 2020 The JetBrains Mono Project Authors. SIL Open Font License, Version 1.1. Full licence in `media/fonts/JetBrainsMono-LICENSE.txt`.
+- Nerd Fonts: as for IosevkaTerm Nerd Font Mono above.

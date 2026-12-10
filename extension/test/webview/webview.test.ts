@@ -187,6 +187,34 @@ test('the bundled IosevkaTerm Nerd Font Mono loads and sizes the cell from its a
   await page.close();
 });
 
+test('the bundled JetBrainsMono Nerd Font Mono loads, with no missing-font warning', async () => {
+  const page = await openTerminal({ fontFamily: "'JetBrainsMono Nerd Font Mono', monospace", fontSize: 14 });
+  const loaded = await page.evaluate(() =>
+    [...document.fonts].filter((f) => f.status === 'loaded').map((f) => `${f.family.replace(/"/g, '')}/${f.weight}/${f.style}`).sort(),
+  );
+  for (const s of ['normal/normal', 'bold/normal', 'normal/italic', 'bold/italic']) {
+    assert.ok(loaded.includes(`JetBrainsMono Nerd Font Mono/${s}`) || loaded.includes(`JetBrainsMono Nerd Font Mono/${s.replace('bold', '700').replace('normal/', '400/')}`), `${s} not loaded: ${loaded.join(', ')}`);
+  }
+  // Not the default font: JetBrains Mono is 600 units wide, Iosevka 500.
+  const { cellWidth } = await metrics(page);
+  assert.ok(cellWidth >= 8, `cell ${cellWidth}px wide`);
+  assert.deepEqual(await page.evaluate(() => (window as any).__sent.filter((m: Sent) => m.type === 'fontMissing')), []);
+  await page.close();
+});
+
+test('a font that is not installed is reported once the fonts load; generic-only lists are not', async () => {
+  const missing = await openTerminal({ fontFamily: "'No Such Font gty-test', 'Nor This One', monospace" });
+  assert.deepEqual(await missing.evaluate(() => (window as any).__sent.filter((m: Sent) => m.type === 'fontMissing')), [
+    { type: 'fontMissing', fontFamily: "'No Such Font gty-test', 'Nor This One', monospace" },
+  ]);
+  await missing.close();
+  for (const fontFamily of ['monospace', "'No Such Font gty-test', 'IosevkaTerm Nerd Font Mono', monospace"]) {
+    const page = await openTerminal({ fontFamily });
+    assert.deepEqual(await page.evaluate(() => (window as any).__sent.filter((m: Sent) => m.type === 'fontMissing')), [], fontFamily);
+    await page.close();
+  }
+});
+
 test('Powerline arches and blocks line up with their segment background at any size and scale', async () => {
   const BLUE = [137, 180, 250];
   // Row 1: left arch, two cells of blue background, right arch, then a full block.

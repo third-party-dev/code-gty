@@ -61,6 +61,10 @@ page! {
     "/fonts/IosevkaTermNerdFontMono-Bold.woff2" => media "fonts/IosevkaTermNerdFontMono-Bold.woff2", "font/woff2";
     "/fonts/IosevkaTermNerdFontMono-Italic.woff2" => media "fonts/IosevkaTermNerdFontMono-Italic.woff2", "font/woff2";
     "/fonts/IosevkaTermNerdFontMono-BoldItalic.woff2" => media "fonts/IosevkaTermNerdFontMono-BoldItalic.woff2", "font/woff2";
+    "/fonts/JetBrainsMonoNerdFontMono-Regular.woff2" => media "fonts/JetBrainsMonoNerdFontMono-Regular.woff2", "font/woff2";
+    "/fonts/JetBrainsMonoNerdFontMono-Bold.woff2" => media "fonts/JetBrainsMonoNerdFontMono-Bold.woff2", "font/woff2";
+    "/fonts/JetBrainsMonoNerdFontMono-Italic.woff2" => media "fonts/JetBrainsMonoNerdFontMono-Italic.woff2", "font/woff2";
+    "/fonts/JetBrainsMonoNerdFontMono-BoldItalic.woff2" => media "fonts/JetBrainsMonoNerdFontMono-BoldItalic.woff2", "font/woff2";
 }
 
 /// Makes the page ready to serve: with `page-payload`, reads it from the

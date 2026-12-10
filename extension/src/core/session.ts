@@ -23,8 +23,12 @@ import { parseFileUri } from '../fileUri';
 import { ExitMsg, ProcessInfoMsg } from '../protocol';
 import { isMultiline } from '../shared/paste';
 import { HostToWebview, parseWebviewMessage, PersistedState, WebviewToHost } from '../shared/messages';
+import { BUNDLED_FAMILIES } from './config';
 import type { Disposable, LaunchPlan, Logger, MessageItem, Platform, TerminalView } from './platform';
 import type { SessionListener, SidecarClient } from './sidecarClient';
+
+/** Font settings already warned about, so every tab does not warn again. */
+const warnedFonts = new Set<string>();
 
 export interface SessionHost {
   readonly platform: Platform;
@@ -286,10 +290,27 @@ export class TerminalSession implements SessionListener {
       case 'reattach':
         if (this.engine) this.attachWebview();
         break;
+      case 'fontMissing':
+        this.warnFontMissing(msg.fontFamily);
+        break;
       case 'log':
         this.host.log[msg.level](`[webview ${this.number}] ${msg.message}`);
         break;
     }
+  }
+
+  /** The page could draw none of the configured fonts and uses a generic one. */
+  private warnFontMissing(fontFamily: string): void {
+    if (warnedFonts.has(fontFamily)) return;
+    warnedFonts.add(fontFamily);
+    const bundled = BUNDLED_FAMILIES.map((f) => `'${f}'`).join(' and ');
+    void this.platform.showMessage(
+      'warning',
+      `None of the terminal's fonts (${fontFamily}) is available where the terminal is shown, so it uses a generic monospace font. ` +
+        `In a browser (code-server, or gty's browser mode), only fonts installed on the machine running the browser can be used, and some browsers hide fonts you installed yourself. ` +
+        `The bundled fonts, ${bundled}, work everywhere: set codeGty.fontFamily to one of them.`,
+      {},
+    );
   }
 
   private metrics = { cellWidth: 9, cellHeight: 18 };

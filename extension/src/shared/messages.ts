@@ -87,6 +87,8 @@ export type WebviewToHost =
   | { type: 'theme'; foreground: number; background: number; cursor: number; palette: number[] }
   | { type: 'clear' }
   | { type: 'reattach' }
+  /** None of the families in `fontFamily` can be drawn in the page: it uses a generic font. */
+  | { type: 'fontMissing'; fontFamily: string }
   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string };
 
 const MAX_TEXT = 8 * 1024 * 1024;
@@ -132,6 +134,8 @@ export function parseWebviewMessage(m: unknown): WebviewToHost | undefined {
       return rgb(o.foreground) && rgb(o.background) && rgb(o.cursor) && Array.isArray(o.palette) && o.palette.length === 16 && o.palette.every(rgb)
         ? { type: 'theme', foreground: o.foreground, background: o.background, cursor: o.cursor, palette: o.palette as number[] }
         : undefined;
+    case 'fontMissing':
+      return str(o.fontFamily, 1000) ? { type: 'fontMissing', fontFamily: o.fontFamily } : undefined;
     case 'log':
       return (o.level === 'info' || o.level === 'warn' || o.level === 'error') && str(o.message, 10000)
         ? { type: 'log', level: o.level, message: o.message }

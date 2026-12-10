@@ -104,7 +104,8 @@
         "codeGty.fontFamily": {
           "type": ["string", "null"],
           "default": "'IosevkaTerm Nerd Font Mono', monospace",
-          "markdownDescription": "Font for this terminal. Defaults to the bundled IosevkaTerm Nerd Font Mono. Leave blank for the bundled font, or set to `null` to use `terminal.integrated.fontFamily` instead."
+          "examples": ["'IosevkaTerm Nerd Font Mono', monospace", "'JetBrainsMono Nerd Font Mono', monospace"],
+          "markdownDescription": "Font for this terminal. Two fonts are bundled and work everywhere, including code-server in a browser: `'IosevkaTerm Nerd Font Mono', monospace` (the default) and `'JetBrainsMono Nerd Font Mono', monospace`. Any font installed on the machine that shows the terminal also works (in code-server, that is the machine running the browser); if none of the fonts named is available, the terminal shows a warning. Leave blank for the default, or set to `null` to use `terminal.integrated.fontFamily` instead."
         },
         "codeGty.fontSize": {
           "type": ["number", "null"],
