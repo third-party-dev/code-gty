@@ -1,0 +1,51 @@
+## Report (step 6b, attempt 1, step agent opus / high)
+- status: DONE
+- files:
+  - created: sidecar/src/native/ctl.rs, app/test/cli.sh, extension/test/unit/cliShim.test.ts, extension/test/conformance/cli.test.ts
+  - changed:
+    - sidecar/src/lib.rs: `pub mod native` always built; `ctl` word in `run_cli`; usage.
+    - sidecar/src/native/mod.rs: every submodule except `ctl` behind `#[cfg(feature = "native")]`.
+    - app/src/main.rs: control words dispatched after `parent_console()`; usage.
+    - app/browser/src/main.rs: control words dispatched before the page assets load.
+    - app/gty.sh: control words skip the viewer and library checks and run browser mode's program.
+    - Dockerfile: test-app-deps copies and runs app/test/cli.sh in cache and memory modes (additions only; verified by the orchestrator).
+    - extension/package.json: `codeGty.cli`, default true.
+    - extension/src/sidecarBinary.ts (`cliShims`, `writeCliShims`, `cliDirFor`), extension/src/env.ts (`cliDir`, `appendPath`), extension/src/terminalConfig.ts, extension/src/manager.ts (`prepareCli`).
+    - extension/test/unit/settingsProfile.test.ts: only the `until()` helper (pre-approved, D-6a-17).
+    - app/assets/app.js(.map): regenerated (D-1-23).
+- tests added or changed:
+  - Rust ctl.rs (15):
+    - parsing: every form, 30 usage errors → exit 2, screen and no tty → 3, `--help` → 0;
+    - request building; profile files read and sent inline; JSONC and base64;
+    - tmux wrapping byte for byte;
+    - reply scanning across reads (BEL/ST, DA1, Ctrl+C);
+    - outcomes; output;
+    - pty: `pty::answered_by_gty` (get, font, `--reset`, `--persist` → notTrusted → exit 1) and `pty::another_terminal_answers_only_da1` (exit 3), raw mode checked as restored.
+  - TS unit cliShim.test.ts (5): shim text and quoting (sh, .cmd), atomic write, mode 755, argument passing, `appendPath` Unix/Windows, PATH after env patches.
+  - Conformance cli.test.ts (2, the G-cli harness): the real `gty-sidecar ctl` runs 14 commands in a harness shell with the session's HostEngine answering, checking exit codes, exact output and the tab's config; the same through the VS Code shim on PATH.
+  - Docker app/test/cli.sh in test-app-deps: with no WebKitGTK, control words run browser mode's program (no library check, bad `GTY_VIEWER` ignored); exit 3 with no tty and on a silent pty; exit 2 on a usage error; cache and memory.
+  - Changed: settingsProfile.test.ts `until()` waits up to 5 s of real time instead of 400 `setImmediate` turns (it flaked 3 times under Docker load; 5/5 green after). No assertion or expected value changed.
+- checks run:
+  - sidecar clippy + test → 0 (30 pass, 1 old ignore); with `--features native` → 0 (52 pass)
+  - app/browser clippy → 0
+  - cross clippy x86_64-pc-windows-gnu and x86_64-apple-darwin, both feature sets → 0 (after fixing two casts)
+  - extension G-ts + `test:conformance` → 0 (unit 214, conformance 50 pass, 6 old skips; webview.js 222,542)
+  - docker sidecar-check, test-app, test-app-deps → 0
+- decisions: D-6b-1 … D-6b-20 in docs/plans/osc-control-decisions.md.
+- facts found:
+  - CLI start-up (§8.3), new Docker-built gty, `setsid gty get size`, 10 runs: from memory via Python median 44 ms (37–51); from `~/.cache/gty/bin` median 6.6 ms (first run ~50 ms). Under 150 ms, so the launcher is unchanged.
+  - tmux 3.6a: with `allow-passthrough on` and both request and DA1 wrapped, the CLI exits 0; off → exit 3 with the message; an unwrapped DA1 is answered by tmux itself.
+  - The detached daemon engine answers nothing (DA1 included): exit 3.
+  - ConPTY: not checkable here.
+  - app/src/main.rs (steps 4/5) compiles and is clippy-clean in Docker.
+- deferred to a person:
+  - §11 row 6 by hand: `gty font X`, `gty get`, `gty profile NAME` in:
+    - VS Code, code-server, the app window, browser mode;
+    - Windows (ConPTY passthrough, the reader-thread console mode, `parent_console()`);
+    - macOS;
+    - over SSH from a gty tab;
+    - inside tmux on a real terminal.
+  - Exit 3 in xterm.
+  - The `gty.cmd` shim on Windows; the shim fallback when the extension directory is read-only.
+  - Alpine busybox `setsid`/`script` before adding cli.sh to test-app-deps-alpine.
+  - Step 7: replace D-6b-3's notTrusted message with §8.2's text; add signing, `--token` and the D9 note.

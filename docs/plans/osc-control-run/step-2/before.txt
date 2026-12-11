@@ -1,0 +1,30 @@
+## git status --porcelain
+ M app/assets/app.js
+ M app/assets/app.js.map
+ M extension/native/platform.ts
+ M extension/scripts/build.mjs
+ M extension/src/core/config.ts
+ M extension/src/core/platform.ts
+ M extension/src/core/session.ts
+ M extension/src/core/sidecarClient.ts
+ M extension/src/terminalConfig.ts
+ M termseq.py
+?? docs/plans/
+?? extension/src/core/control.ts
+?? extension/test/unit/control.test.ts
+?? extension/test/unit/controlFacts.test.ts
+?? extension/test/unit/sessionSettings.test.ts
+?? gty-linux-x64
+
+## git diff --stat
+ app/assets/app.js                   | 636 +++++++++++++++++++++++-----
+ app/assets/app.js.map               |   8 +-
+ extension/native/platform.ts        |   2 +-
+ extension/scripts/build.mjs         |   2 +-
+ extension/src/core/config.ts        |  24 +-
+ extension/src/core/platform.ts      |   8 +-
+ extension/src/core/session.ts       | 150 ++++++-
+ extension/src/core/sidecarClient.ts |   7 +-
+ extension/src/terminalConfig.ts     |   5 +-
+ termseq.py                          | 809 +++++++++++++++++++++++++++++++++---
+ 10 files changed, 1455 insertions(+), 196 deletions(-)

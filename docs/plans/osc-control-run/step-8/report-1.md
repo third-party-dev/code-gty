@@ -1,0 +1,38 @@
+## Report (step 8, attempt 1, step agent sonnet / medium; resumed once after a usage-limit stop, D-8-1)
+- status: DONE
+- files:
+  - created: extension/src/core/downloads.ts; extension/test/unit/consent.test.ts; extension/test/conformance/consent.test.ts
+  - changed: extension/src/engine/hostEngine.ts; extension/src/engine/imageBridge.ts; extension/src/core/session.ts; extension/src/core/platform.ts; extension/src/session.ts; extension/native/ipc.ts; extension/native/platform.ts; extension/package.json; extension/test/conformance/realSession.ts; sidecar/src/native/boot.rs; app/src/main.rs
+  - not touched: browser.rs (browser mode downloads inside the page, so it needs no ipc). app/assets/app.js not rebuilt by the agent.
+- tests added or changed:
+  - extension/test/unit/consent.test.ts, 7 tests: consentMode; parseOpenUrl (http(s) only, leading colon, bad UTF-8, length cap, control and bidi characters); downloadFileName and formatSize; parseItermArgs name (base64 UTF-8) and the 16 MiB cap; engine: File inline=0 handed over, split across 7-byte chunks, images on and off, original not forwarded; multipart inline=0, nothing handed over when downloads are off; over 16 MB refused with a log line, exactly 16 MB passes.
+  - extension/test/conformance/consent.test.ts, 4 tests against the real sidecar: Save… hands the sanitized name and bytes to the platform; multipart with images off still asks, dismissing saves nothing; downloads `off` shows and saves nothing, `programSettings: off` does not stop the prompt; OpenURL opens after Open, while `off`, `file:`, `javascript:` and a dismissed prompt do not.
+  - Rust (boot.rs): `file_names_are_made_safe`, `downloads_get_a_unique_name_and_never_overwrite`.
+  - Changed helper test/conformance/realSession.ts: fake platform can press a named button (`press`) and capture saved files (`saved`); with neither option set it behaves as before.
+  - No existing test deleted, skipped or loosened. No termseq-expected.json rows.
+- checks run:
+  - extension: npm ci, typecheck, lint, build ok (webview.js 222,542 bytes, budget 250,000); test:unit 241 pass, 0 fail.
+  - sidecar: clippy -D warnings clean; cargo test 46 passed, 1 ignored; with --features native clean, 70 passed, 1 ignored.
+  - cargo build, then npm run test:conformance: 57 pass, 0 fail, 6 skipped.
+  - docker build --target test-webview, sidecar-check, test-app: all exit 0.
+  - termseq.py, gty-linux-x64, dist/ and docs/plans/ not edited.
+- decisions (numbered D-8-1…D-8-11 by the agent; recorded as D-8-2…D-8-12):
+  - programSettings does not gate downloads or OpenURL (§5.5, §9); they have their own settings; `programSettings: off` still lets them ask. A conformance test pins this.
+  - Defaults `ask` for both; any value other than `off` means `ask`; downloads treated as off when the platform has no `saveFile`.
+  - One prompt at a time per tab (§14.6 rule 1); a download or OpenURL arriving while one is open is dropped with an info log. A queue was rejected (memory). Residual: after dismissal output can prompt again.
+  - Browser mode downloads in the page (Blob + a[download]); no `download` HostToWebview message and no `saveFile` in browser.rs; slight deviation from §10.6, which listed a `download` message.
+  - `Platform.saveFile?(name, bytes): Promise<string | undefined>`, optional; resolves with where the file went, undefined if cancelled, throws on failure; "Saved X to <where>" message; VS Code dialog starts in the first workspace folder or home, on the extension host's machine.
+  - 16 MB cap = 16 MiB decoded (`MAX_FILE_BYTES`); over-long base64 refused before decoding; the 24 MB sequence cap still applies; Rust refuses over 16 MiB too.
+  - Engine collects `File=` and multipart when images or downloads are on (`EngineHost.downloads()`/`download()`); images off + downloads on: inline=1 collected and dropped; downloads off: inline=0 dropped as before.
+  - File names: `name=` base64 UTF-8; directory part removed; controls, bidi and `<>:"|?*` → `_`; leading/trailing dots and spaces trimmed; capped at 128 chars; Windows reserved names get a `_` prefix; empty → `download`; done in TS and Rust (`boot::safe_file_name`); `size=` ignored.
+  - Native save (`boot::save_unique`): `$XDG_DOWNLOAD_DIR` if absolute, else ~/Downloads (or %USERPROFILE%\Downloads), created if its parent exists, else home, then temp; `create_new`, `name (1).ext` … up to 1000; user-dirs.dirs not parsed; writes on a thread; a failed write removes the partial file.
+  - OpenURL: only `:<base64>`; http(s) with a host, ≤ 2000 chars, no whitespace/control/bidi; message shows the full URL with an Open button; opens through `Platform.openLink('url')`; rejected URLs logged and ignored.
+  - Multipart FilePart joins base64 pieces as text, as the image path already did; mid-stream `=` padding ends the data (existing behaviour, unchanged); tests use 3-byte parts.
+- facts found: no "to confirm" item came up. The native saveFile ipc in app/src/main.rs is compile-checked by test-app but not run. Browser-mode and VS Code save dialogs not exercised.
+- deferred to a person:
+  - Download prompt and Save… in VS Code desktop, Remote and code-server; in Remote the dialog is on the remote machine.
+  - Native window saves to the real ~/Downloads with a unique name; the message shows in the page.
+  - Browser mode: the download starts and the Blob link works in Chromium, Firefox and Safari (no webview browser test added).
+  - termseq `persistent` tests (osc1337 download and OpenURL) in the three UIs, and `off` refuses.
+  - Windows and macOS Downloads folder.
+  - A 16 MB download through the app's web view ipc.

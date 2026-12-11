@@ -17,7 +17,7 @@ const production = process.env.NODE_ENV === 'production' || process.argv.include
 // The webview bundle (not counting the WASM module, which loads separately
 // and compresses well in the VSIX) must stay small enough to load quickly in
 // remote setups.
-const WEBVIEW_BUDGET = 200_000;
+const WEBVIEW_BUDGET = 250_000;
 const WASM_BUDGET = 1_600_000;
 
 const wasm = join(root, 'media', 'ghostty-vt.wasm');

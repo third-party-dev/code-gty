@@ -1,0 +1,22 @@
+## Report (step 10, attempt 1, step agent sonnet / medium)
+- status: DONE
+- files: app/README.md, extension/README.md, docs/protocol.md, docs/plans/PLAN-termseq-osc1337-osc50.md (§2 only: new fact 12; no termseq results; D-10-1)
+- tests added or changed: none
+- checks run: a throwaway scratchpad script checked the four changed .md files: every relative link resolves; every `codeGty.*` name is a setting or command in extension/package.json. It first flagged `codeGty.sendText` in old HEAD text of extension/README.md (registered in extension.ts, not in package.json); the sentence was reworded. No state-changing git command; no code, tests, termseq.py, gty-linux-x64 or dist/ touched.
+- decisions:
+  - Sidecar `Gty.Ctl=` channel and the new ipc messages documented as two new sections of docs/protocol.md after the Daemon section (plan names protocol.md).
+  - `get` documented as narrower than "any key" (D-6a-4, D-6a-16): the 16 changeable keys plus read-only osc52, notifications, images, progress, programSettings, settingsProfile.
+  - Browser-mode downloads documented as a Blob download in the page, no `download` message; `saveFile` ipc native-window only (D-8-5); `annotations` and `dpr` messages mentioned.
+  - Signing details from D-7-*: HMAC-SHA256 with the "gty-ctl-v1" prefix; 32-hex token used as UTF-8; ctl-v1.key 32 raw bytes; canonical JSON (sorted keys, ECMAScript numbers); challenge consumed at start, ≤ 8 per tab; order of checks; reason codes; `unset all` + persist = badValue.
+  - programSettings semantics per D-6a-12 and D-8-2: `tab` refuses saves, `off` refuses changes, queries answer; downloads, OpenURL and annotations not governed by it.
+  - RequestAttention in VS Code = tab-title marker only (D-4-8); app = taskbar/dock request; browser mode = title blink.
+  - Profile indicator = title suffix (D-5-6); Reset Terminal Settings = RIS without the screen, back to the start profile (D-5-1); `gty profile --clear` = no profile; `gty unset --all` removes only the tab's own changes.
+  - `codeGty.cli` row in the app README settings table, noted as VS Code only.
+  - `gty token` and `--token` documented although §8.1 does not list them (built in ctl.rs).
+  - Annotation limits from D-9-4/D-9-5.
+  - D-6a-18 file-probing note in extension/README.md (Security) and the app README; `programSettings: off` closes it.
+  - Old extension/README.md sentence naming `codeGty.sendText` reworded to "the unlisted `sendText` command, under the same `codeGty.` prefix" (adding it to package.json would be a code change; leaving it fails the gate).
+  - Termseq plan §2 item 12: gty implements these sequences (listed); UnicodeVersion accepted and ignored, ShellIntegrationVersion accepted with no effect; results are for that plan's step 8.
+  - App README Settings: "read at start" replaced by the ~1 s settings.json check; only gty.viewer and gty.browser need a restart (§4.4, D-7-10). The ipc line in "How it fits together" names attention, saved files and settings; the ASCII diagram not realigned.
+- facts found: none to confirm. From the code: `hello` returns ui, os, persist, keys; CLI words `font set get unset profile token`; page ipc includes readText, settingsUpdate, verifyLocalMac, saveFile, attention; program-to-page `settings` message built.
+- deferred to a person: read the READMEs and protocol.md for tone; run the `gty` examples in a real window, on Windows, macOS and over SSH; decide D-6a-16; security-review D-6a-18; check the app README's `gty set colors.background '"#101010"'` example.

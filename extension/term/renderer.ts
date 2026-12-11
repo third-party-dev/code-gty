@@ -24,6 +24,8 @@ export interface RenderOptions extends FontOptions {
   drawBoldTextInBrightColors: boolean;
   minimumContrastRatio: number;
   customGlyphs: boolean;
+  /** A band behind the row the cursor is on. */
+  highlightCursorLine: boolean;
 }
 
 export interface Metrics {
@@ -85,10 +87,15 @@ export interface FrameState {
   /** Hovered link: row and inclusive column range. */
   hover: { y: number; start: number; end: number } | undefined;
   images: ImageDraw[];
+  /** Annotated runs (OSC 1337 AddAnnotation): row and inclusive column range; drawn with a dotted underline. */
+  annotations: { y: number; start: number; end: number }[];
 }
 
 /** U+10EEEE, the Kitty graphics Unicode placeholder. */
 export const IMAGE_PLACEHOLDER = 0x10eeee;
+
+/** How far the cursor-line band moves from the background toward the foreground colour. */
+export const CURSOR_LINE_MIX = 0.12;
 
 const css = (c: Rgb) => `#${c.toString(16).padStart(6, '0')}`;
 
@@ -187,6 +194,7 @@ export class Renderer {
   private lastCursorRow: number | undefined;
   private lastHighlightRows = new Set<number>();
   private lastHoverRow: number | undefined;
+  private lastAnnotationRows = new Set<number>();
   private blinkRows = new Set<number>();
   private hadImages = false;
   private needFull = true;
@@ -322,7 +330,10 @@ export class Renderer {
       for (const h of state.highlights) redraw.add(h.y);
       if (this.lastHoverRow !== undefined) redraw.add(this.lastHoverRow);
       if (state.hover) redraw.add(state.hover.y);
+      for (const y of this.lastAnnotationRows) redraw.add(y);
+      for (const a of state.annotations) redraw.add(a.y);
     }
+    this.lastAnnotationRows = new Set(state.annotations.map((a) => a.y));
     this.lastHighlightRows = new Set(state.highlights.map((h) => h.y));
     this.lastHoverRow = state.hover?.y;
     this.lastCursorRow = cursor.y;
@@ -333,6 +344,12 @@ export class Renderer {
       list.push(h);
       byRow.set(h.y, list);
     }
+    const marksByRow = new Map<number, { start: number; end: number }[]>();
+    for (const a of state.annotations) {
+      const list = marksByRow.get(a.y) ?? [];
+      list.push(a);
+      marksByRow.set(a.y, list);
+    }
     const layers = (l: 0 | 1 | 2) => state.images.filter((i) => i.layer === l).sort((a, b) => a.z - b.z);
     if (full) for (const img of layers(0)) this.drawImage(img);
 
@@ -340,12 +357,13 @@ export class Renderer {
     for (const y of [...redraw].sort((a, b) => a - b)) {
       const row = this.rows[y];
       if (!row) continue;
-      if (this.drawRowBackground(row, cols, byRow.get(y))) blink.add(y);
+      const band = this.opts.highlightCursorLine && cursor.visible && cursor.y === y;
+      if (this.drawRowBackground(row, cols, byRow.get(y), band)) blink.add(y);
     }
     if (full) for (const img of layers(1)) this.drawImage(img);
     for (const y of redraw) {
       const row = this.rows[y];
-      if (row) this.drawRowText(row, cols, state, cursor);
+      if (row) this.drawRowText(row, cols, state, cursor, marksByRow.get(y));
     }
     if (full) for (const img of layers(2)) this.drawImage(img);
     this.blinkRows = blink;
@@ -389,11 +407,12 @@ export class Renderer {
   }
 
   /** Returns true if the row has blinking text. */
-  private drawRowBackground(row: Row, cols: number, highlights: Highlight[] | undefined): boolean {
+  private drawRowBackground(row: Row, cols: number, highlights: Highlight[] | undefined, band = false): boolean {
     const ctx = this.ctx;
     const m = this.metrics;
     const y0 = row.y * m.cellH;
-    ctx.fillStyle = css(this.pal.background);
+    // The cursor-line band is the row's base colour: cells with a background of their own draw over it.
+    ctx.fillStyle = css(band ? mix(this.pal.background, this.pal.foreground, CURSOR_LINE_MIX) : this.pal.background);
     ctx.fillRect(0, y0, cols * m.cellW, m.cellH);
     let blink = false;
     let runStart = 0;
@@ -426,7 +445,7 @@ export class Renderer {
     return blink;
   }
 
-  private drawRowText(row: Row, cols: number, state: FrameState, cursor: CursorState): void {
+  private drawRowText(row: Row, cols: number, state: FrameState, cursor: CursorState, marks?: { start: number; end: number }[]): void {
     const m = this.metrics;
     const y0 = row.y * m.cellH;
     for (let x = 0; x < cols; x++) {
@@ -445,6 +464,7 @@ export class Renderer {
       const hidden = c.flags & CellFlag.Invisible || (c.flags & CellFlag.Blink && !state.blinkOn);
       const alpha = c.flags & CellFlag.Faint ? 0.5 : 1;
       if (c.text && !hidden) this.drawText(c, x, y0, span, color, alpha);
+      if (marks?.some((a) => x >= a.start && x <= a.end)) this.drawAnnotationMark(x, y0, span, color, alpha);
       const hovered = state.hover && state.hover.y === row.y && x >= state.hover.start && x <= state.hover.end;
       if (c.underline !== Underline.None || c.flags & (CellFlag.Strikethrough | CellFlag.Overline) || hovered) {
         if (c.underlineColor !== undefined && c.underline !== Underline.None) color = c.underlineColor;
@@ -485,6 +505,24 @@ export class Renderer {
     ctx.globalAlpha = alpha;
     ctx.drawImage(g.canvas as CanvasImageSource, x * m.cellW - g.pad, y0);
     ctx.globalAlpha = 1;
+  }
+
+  /** The dotted underline under annotated cells. Its dots line up from one cell to the next. */
+  private drawAnnotationMark(x: number, y0: number, span: number, color: Rgb, alpha: number): void {
+    const ctx = this.ctx;
+    const m = this.metrics;
+    const x0 = x * m.cellW;
+    const x1 = x0 + m.cellW * span;
+    const t = m.lineW;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = css(color);
+    for (let px = x0 - (x0 % (t * 2)); px < x1; px += t * 2) {
+      const from = Math.max(px, x0);
+      const to = Math.min(px + t, x1);
+      if (to > from) ctx.fillRect(from, y0 + m.underlineY, to - from, t);
+    }
+    ctx.restore();
   }
 
   private drawDecorations(c: Cell, x: number, y0: number, span: number, ulColor: Rgb, color: Rgb, alpha: number, hovered: boolean): void {

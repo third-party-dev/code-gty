@@ -61,6 +61,7 @@ const CONFIG: WebviewConfig = {
   drawBoldTextInBrightColors: true,
   minimumContrastRatio: 1,
   customGlyphs: true,
+  highlightCursorLine: false,
   wordSeparators: ' ()[]{}\',"`─‘’“”|',
   kittyKeyboard: true,
   images: true,
@@ -636,5 +637,253 @@ test('a Ctrl+K chord reaches the workbench even when Ctrl is pressed again for t
   await page.keyboard.press('Control+e');
   await page.waitForFunction(() => (window as any).__sent.some((m: Sent) => m.type === 'input'));
   assert.deepEqual(await inputs(page), ['\x05']);
+  await page.close();
+});
+
+test('highlightCursorLine draws a band behind the cursor row only, follows the cursor, and turns on and off with the config', async () => {
+  const page = await openTerminal({ highlightCursorLine: false });
+  // The colour of an empty cell (column 60) in a row, as drawn on the canvas.
+  const px = (row: number) =>
+    page.evaluate((r) => {
+      const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+      const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+      const d = canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor((r + 0.5) * m.cellHeight), 1, 1).data;
+      return [d[0], d[1], d[2]].join(',');
+    }, row);
+  const config = (highlightCursorLine: boolean) =>
+    page.evaluate((c) => window.postMessage({ type: 'config', config: c }, '*'), { ...CONFIG, highlightCursorLine });
+  const settle = () => page.waitForTimeout(150);
+  // Off: every row is the background, the cursor row too.
+  await output(page, '\x1b[3;1Hhello');
+  await settle();
+  const bg = await px(10);
+  assert.equal(await px(2), bg);
+  assert.equal(await px(5), bg);
+  // On: a band behind row 2 (the cursor is at the end of "hello").
+  await config(true);
+  await page.waitForFunction(([row, plain]) => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const d = canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor((row + 0.5) * m.cellHeight), 1, 1).data;
+    return [d[0], d[1], d[2]].join(',') !== plain;
+  }, [2, bg] as const);
+  const band = await px(2);
+  assert.notEqual(band, bg);
+  assert.equal(await px(1), bg);
+  assert.equal(await px(3), bg);
+  assert.equal(await px(10), bg);
+  // The text on the band is still drawn: the row holds more than one colour.
+  assert.equal(await page.evaluate(() => (window as any).__gty.text().includes('hello')), true);
+  // Moving the cursor moves the band, with the same colour.
+  await output(page, '\x1b[6;1H');
+  await page.waitForFunction(([plain]) => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const d = canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor(2.5 * m.cellHeight), 1, 1).data;
+    return [d[0], d[1], d[2]].join(',') === plain;
+  }, [bg] as const);
+  assert.equal(await px(5), band);
+  assert.equal(await px(2), bg);
+  // A hidden cursor has no band.
+  await output(page, '\x1b[?25l');
+  await page.waitForFunction(([plain]) => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const d = canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor(5.5 * m.cellHeight), 1, 1).data;
+    return [d[0], d[1], d[2]].join(',') === plain;
+  }, [bg] as const);
+  await output(page, '\x1b[?25h');
+  await page.waitForFunction(([plain]) => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const d = canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor(5.5 * m.cellHeight), 1, 1).data;
+    return [d[0], d[1], d[2]].join(',') !== plain;
+  }, [bg] as const);
+  // Back off: no band anywhere.
+  await config(false);
+  await page.waitForFunction(([plain]) => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const d = canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor(5.5 * m.cellHeight), 1, 1).data;
+    return [d[0], d[1], d[2]].join(',') === plain;
+  }, [bg] as const);
+  assert.equal(await px(5), bg);
+  await page.close();
+});
+
+test('highlightCursorLine from the first config draws the band at once', async () => {
+  const page = await openTerminal({ highlightCursorLine: true });
+  await page.waitForFunction(() => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const px = (r: number) => Array.from(canvas.getContext('2d')!.getImageData(Math.floor(60.5 * m.cellWidth), Math.floor((r + 0.5) * m.cellHeight), 1, 1).data).join(',');
+    return px(0) !== px(8);
+  });
+  await page.close();
+});
+
+// ---- annotations (OSC 1337 AddAnnotation, PLAN-osc1337-osc50-control §5.6) ------------------
+
+type AnnotationMsg = { add?: { id: number; fromBottom: number; col: number; length: number; text: string; hidden?: boolean }[]; remove?: number[] };
+const annotate = (page: Page, m: AnnotationMsg) =>
+  page.evaluate((msg) => window.postMessage({ type: 'annotations', ...msg }, '*'), {
+    ...m,
+    add: m.add?.map((a) => ({ hidden: false, ...a })),
+  });
+/** The note the page has for a viewport cell, or undefined. */
+const noteAt = (page: Page, col: number, row: number) => page.evaluate(([c, r]) => (window as any).__gty.term.annotationAt(c, r) as string | undefined, [col, row]);
+const screenRows = (page: Page) => page.evaluate(() => (window as any).__gty.term.mirror.rows as number);
+/** How many pixels in the lower half of a cell differ from the page background: an empty cell with a dotted underline has some. */
+const inkBelow = (page: Page, col: number, row: number) =>
+  page.evaluate(
+    ([c, r]) => {
+      const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+      const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+      const x0 = c * m.cellWidth;
+      const y0 = r * m.cellHeight + Math.floor(m.cellHeight / 2);
+      const d = canvas.getContext('2d')!.getImageData(x0, y0, m.cellWidth, Math.ceil(m.cellHeight / 2)).data;
+      const bg = canvas.getContext('2d')!.getImageData(x0, r * m.cellHeight, 1, 1).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] !== bg[0] || d[i + 1] !== bg[1] || d[i + 2] !== bg[2]) n++;
+      return n;
+    },
+    [col, row],
+  );
+const tooltipText = (page: Page) => page.evaluate(() => { const t = document.querySelector('.gty-tooltip') as HTMLElement; return t.hidden ? undefined : t.textContent; });
+
+test('an annotation is drawn with a dotted underline, shows its note under the pointer, and stays with its text', async () => {
+  const page = await openTerminal();
+  const rows = await screenRows(page);
+  // "a  b" on row 3: two empty cells between the letters.
+  await output(page, '\x1b[4;1Ha  b');
+  await page.waitForFunction(() => (window as any).__gty.text().includes('a  b'));
+  assert.equal(await inkBelow(page, 1, 3), 0);
+  await annotate(page, { add: [{ id: 1, fromBottom: rows - 1 - 3, col: 0, length: 40, text: 'termseq note' }] });
+  // The run is cut at the last cell with text: b is column 3.
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(3, 3) === 'termseq note');
+  assert.equal(await noteAt(page, 0, 3), 'termseq note');
+  assert.equal(await noteAt(page, 4, 3), undefined);
+  assert.equal(await noteAt(page, 0, 2), undefined);
+  // The empty cell between the letters has the dots; the empty cell after the text has none.
+  await page.waitForFunction(([c, r]) => {
+    const m = (window as any).__gty.term.cellMetrics as { cellWidth: number; cellHeight: number };
+    const canvas = document.querySelector('#terminal canvas') as HTMLCanvasElement;
+    const d = canvas.getContext('2d')!.getImageData(c * m.cellWidth, r * m.cellHeight + Math.floor(m.cellHeight / 2), m.cellWidth, Math.ceil(m.cellHeight / 2)).data;
+    const bg = canvas.getContext('2d')!.getImageData(c * m.cellWidth, r * m.cellHeight, 1, 1).data;
+    for (let i = 0; i < d.length; i += 4) if (d[i] !== bg[0] || d[i + 1] !== bg[1] || d[i + 2] !== bg[2]) return true;
+    return false;
+  }, [1, 3] as const);
+  assert.ok((await inkBelow(page, 2, 3)) > 0);
+  assert.equal(await inkBelow(page, 5, 3), 0);
+  // Hover: the note appears under the pointer, and goes when it leaves the run.
+  const over = await cellCenter(page, 1, 3);
+  await page.mouse.move(over.x, over.y);
+  await page.waitForFunction(() => (document.querySelector('.gty-tooltip') as HTMLElement).hidden === false);
+  assert.equal(await tooltipText(page), 'termseq note');
+  const away = await cellCenter(page, 10, 3);
+  await page.mouse.move(away.x, away.y);
+  await page.waitForFunction(() => (document.querySelector('.gty-tooltip') as HTMLElement).hidden === true);
+  // Scrolled by output: the mark moves up with its text, into history and still there when scrolled back to.
+  await output(page, '\r\n'.repeat(rows + 5));
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(0, 3) === undefined);
+  await page.evaluate(() => (window as any).__gty.term.scrollLines(-1000));
+  await page.waitForFunction(() => (window as any).__gty.text().includes('a  b'));
+  const lines = await page.evaluate(() => (window as any).__gty.text().split('\n') as string[]);
+  const row = lines.findIndex((l) => l.includes('a  b'));
+  assert.ok(row >= 0);
+  assert.equal(await noteAt(page, 3, row), 'termseq note');
+  assert.equal(await noteAt(page, 4, row), undefined);
+  await page.close();
+});
+
+test('RIS and the alternate screen: reset removes the annotations; the alternate screen hides them and gives them back', async () => {
+  const page = await openTerminal();
+  const rows = await screenRows(page);
+  await output(page, 'hello');
+  await page.waitForFunction(() => (window as any).__gty.text().includes('hello'));
+  await annotate(page, { add: [{ id: 1, fromBottom: rows - 1, col: 0, length: 5, text: 'greeting' }] });
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(0, 0) === 'greeting');
+  await output(page, '\x1b[?1049h\x1b[Halt text');
+  await page.waitForFunction(() => (window as any).__gty.text().includes('alt text'));
+  assert.equal(await noteAt(page, 0, 0), undefined);
+  await output(page, '\x1b[?1049l');
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(0, 0) === 'greeting');
+  await output(page, '\x1bc');
+  await page.waitForFunction(() => !(window as any).__gty.text().includes('hello'));
+  await output(page, 'hello');
+  await page.waitForFunction(() => (window as any).__gty.text().includes('hello'));
+  assert.equal(await noteAt(page, 0, 0), undefined);
+  await page.close();
+});
+
+test('removing an annotation, replacing one with the same id, and the cap on what the page keeps', async () => {
+  const page = await openTerminal();
+  const rows = await screenRows(page);
+  await output(page, 'one\r\ntwo\r\nthree');
+  await page.waitForFunction(() => (window as any).__gty.text().includes('three'));
+  const at = (row: number) => rows - 1 - row;
+  await annotate(page, { add: [{ id: 1, fromBottom: at(0), col: 0, length: 3, text: 'a' }, { id: 2, fromBottom: at(1), col: 0, length: 3, text: 'b' }] });
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(0, 1) === 'b');
+  await annotate(page, { remove: [1] });
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(0, 0) === undefined);
+  assert.equal(await noteAt(page, 0, 1), 'b');
+  // The same id again: replaced, not doubled.
+  await annotate(page, { add: [{ id: 2, fromBottom: at(2), col: 0, length: 5, text: 'c' }] });
+  await page.waitForFunction(() => (window as any).__gty.term.annotationAt(0, 2) === 'c');
+  assert.equal(await noteAt(page, 0, 1), undefined);
+  // Many at once: the page keeps the newest 256 (the host's cap), whatever it is sent.
+  const many = Array.from({ length: 600 }, (_, i) => ({ id: 100 + i, fromBottom: at(i % rows), col: 0, length: 1, text: `n${i}` }));
+  await annotate(page, { add: many });
+  await page.waitForTimeout(300);
+  const size = () => page.evaluate(() => (window as any).__gty.term.annotations.size as number);
+  assert.ok((await size()) <= 256, `kept ${await size()}`);
+  // Bad items are ignored, not thrown on, and add nothing.
+  const before = await size();
+  await annotate(page, { add: [{ id: 5, fromBottom: -3, col: 0, length: 1, text: 'x' }, { id: 6, fromBottom: 1.5, col: 0, length: 1, text: 'x' }, { id: 7, fromBottom: 0, col: -1, length: 1, text: 'x' }] as never });
+  await page.waitForTimeout(200);
+  assert.equal(await size(), before);
+  await page.close();
+});
+
+test('annotations that arrive while the snapshot history is still restored land on the right rows', async () => {
+  const vt = loadVtSync(new WebAssembly.Module(readFileSync(join(MEDIA, 'ghostty-vt.wasm'))));
+  const engine = new HostEngine(
+    vt,
+    { cols: 80, rows: 20, scrollbackLines: 100000, colors: {}, cursorStyle: 'block', cursorBlink: false, xtversion: 'x', answerback: '', clipboard: 'write' },
+    { writePty: () => undefined, forward: () => undefined },
+  );
+  let text = '';
+  for (let i = 0; i < 60000; i++) text += `history ${i}\r\n`;
+  engine.push(new TextEncoder().encode(`${text}prompt$ `));
+  const snapshot = engine.snapshot();
+  const total = engine.term.scrollbar.total;
+  const page = await openTerminal({ scrollback: 100000 }, 1, false);
+  await page.evaluate((snap) => window.postMessage({ type: 'attach', snapshot: new Uint8Array(snap), cols: 80, rows: 20 }, '*'), [...snapshot]);
+  // At once, before the history is all back: "history 5" is row 5 of the screen, "history 59990" is near the bottom.
+  await annotate(page, {
+    add: [
+      { id: 1, fromBottom: total - 1 - 5, col: 0, length: 9, text: 'early' },
+      { id: 2, fromBottom: total - 1 - 59990, col: 0, length: 12, text: 'late' },
+    ],
+  });
+  // They had to wait for the history (the restore runs in slices, and 60000 lines take much longer than this round trip): held, not placed yet.
+  assert.ok(await page.evaluate(() => (window as any).__gty.term.pendingAnnotations.length > 0), 'held while the history was restored');
+  await page.waitForFunction(() => (window as any).__gty.text().includes('prompt$'));
+  // The output that follows scrolls the screen by two lines.
+  await output(page, '\r\nmore\r\nmore');
+  const at = async (n: number) => {
+    await page.evaluate((m) => (window as any).__gty.term.mirror.scrollViewport({ row: m }), Math.max(0, n - 3));
+    await page.waitForFunction((m) => ((window as any).__gty.text() as string).split('\n').some((l) => l.trim() === `history ${m}`), n);
+    const lines = await page.evaluate(() => (window as any).__gty.text().split('\n') as string[]);
+    const row = lines.findIndex((l) => l.trim() === `history ${n}`);
+    assert.ok(row >= 0, `history ${n} in view`);
+    return noteAt(page, 0, row);
+  };
+  // Once the restore finishes (it runs in slices), both are on their rows.
+  await page.waitForFunction(() => (window as any).__gty.term.annotations.size === 2, undefined, { timeout: 15000 });
+  assert.equal(await at(5), 'early');
+  assert.equal(await at(59990), 'late');
+  assert.equal(await at(6), undefined);
+  engine.dispose();
   await page.close();
 });

@@ -7,12 +7,17 @@
 //!
 //!   gty-browser [--attach [SESSION]] [--browser[=PATH]]   the terminal in a web browser
 //!   gty-browser --list | ls          the daemon's sessions
+//!   gty-browser font|set|get|unset|profile|token ...   change the terminal this runs in
 //!   gty-browser --server ... | --selftest | --version
+//!
+//! The launcher runs this program (not the app) for the control words, so
+//! they work where WebKitGTK is missing; they are handled before the page is
+//! loaded, so GTY_PAGE is not needed.
 
 #[path = "../../src/assets.rs"]
 mod assets;
 
-use gty_sidecar::native::{boot, browser, sessions};
+use gty_sidecar::native::{boot, browser, ctl, sessions};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -31,6 +36,8 @@ fn main() {
             return;
         }
         Some("--list") | Some("ls") if args.len() == 1 => std::process::exit(sessions::list_command()),
+        // `gty font|set|get|unset|profile|token` (PLAN-osc1337-osc50-control §8.3).
+        Some(word) if ctl::is_word(word) => std::process::exit(ctl::main(&args)),
         _ => {}
     }
     let attach = match sessions::attach_arg(&mut args) {
@@ -54,7 +61,7 @@ fn main() {
         }
     };
     if let Some(other) = args.first() {
-        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH]] | gty --list | gty --version  (unknown argument {other:?})");
+        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH]] | gty --list | gty --version | gty font|set|get|unset|profile|token ...  (unknown argument {other:?})");
         std::process::exit(2);
     }
     std::process::exit(browser::run(VERSION, &assets::ASSETS, browser_path, attach));

@@ -23,6 +23,7 @@ The terminal speaks the same protocols as Ghostty itself:
 - **Mouse reporting** in every format (X10, UTF-8, SGR, URxvt, SGR pixels), focus reporting, bracketed paste and Kitty paste events.
 - **Notifications** (OSC 9, OSC 777, and Kitty's OSC 99) as VS Code notifications when the tab is not focused (`codeGty.notifications`). Kitty notifications can be sent in pieces, set urgency (critical ones show as warnings), choose when to show (`o=unfocused`/`invisible`), add buttons, and ask to hear back when they are clicked or dismissed; **Show Terminal** counts as clicking the notification. Closing a notification from the program, expiry, icons and sounds are not supported, and the capability query (`p=?`) says so. At most 8 are shown per 10 seconds per terminal; **progress** (OSC 9;4) in the status bar and tab title (`codeGty.progress`), **program status** (OSC 7501, used by build tools and coding agents) in the status bar, and the other ConEmu commands that make sense outside ConEmu: tab title (OSC 9;3; empty resets it), message box (OSC 9;2, shown even when the tab is focused, unless notifications are off), current directory (OSC 9;9) and prompt start (OSC 9;12). ConEmu's GUI macros, run-process, print-variable, sleep and wait commands (OSC 9;1, 9;5 to 9;8) do nothing, because they would let any output run commands or read your environment; extensions can still see them through `onDidReceiveSequence`.
 - **The clipboard** through OSC 52 and the Kitty clipboard protocol, as `codeGty.osc52` allows.
+- **iTerm2 and xterm control sequences** (OSC 1337 and OSC 50), to read and change the tab's own settings, ring its bell for attention, copy, and offer files: see [Sequences and the `gty` command](#sequences-and-the-gty-command).
 
 Not supported: DEC double-width and double-height lines (`ESC # 3/4/6`), which show at normal size, and Kitty text sizing (OSC 66), whose text is shown at normal size.
 
@@ -42,6 +43,62 @@ VS Code does not let extensions read your keybindings, so if you have custom sho
 | Previous or next command | `Ctrl+Up`, `Ctrl+Down` | `Cmd+Up`, `Cmd+Down` |
 | Clear | Command Palette | `Cmd+K` |
 | Scroll a page | `Shift+PageUp`, `Shift+PageDown` | `Shift+PageUp`, `Shift+PageDown` |
+
+## Sequences and the `gty` command
+
+Programs can ask about and change the terminal they run in. A change is for that tab only (it survives a reload and reattaching, and goes when the tab closes), unless it is saved with a signed request (see Security below). Every sequence is `OSC 1337 ; <body> ST` unless it says OSC 50.
+
+| What | Sequences |
+| --- | --- |
+| Replies | `ReportCellSize`, `Capabilities` (also `TERM_FEATURES` in new shells), `ReportVariable=<base64 name>` (`name`, `path`, `columns`, `rows`, `hostname`, `username`, `profileName`, `termid`, `user.<x>`; never the environment or files) |
+| The tab's look | `CursorShape=0/1/2`; `SetColors=` for `fg`, `bg`, `curbg`, the 16 ANSI names, `selbg`, `selfg`, `curfg`, `preset=<profile>`, and `tab=<colour>` (a coloured dot on the tab icon; `default` restores it); `HighlightCursorLine=yes/no`; `ClearScrollback`; `SetProfile=<spec>` |
+| Session information | `CurrentDir=`, `RemoteHost=<user>@<host>` (file links are not opened when the host is another machine), `SetUserVar=<name>=<base64>` (read back with `ReportVariable user.<name>`; extensions get `onDidChangeUserVar`), `SetMark` (adds a stop for **Scroll to Previous/Next Command**) |
+| Clipboard, attention, notifications | `Copy=:<base64>`, `CopyToClipboard` ... `EndCopy` (the text is also shown), under `codeGty.osc52`; `Notification=title=...;message=...` under `codeGty.notifications`; `RequestAttention=yes/once/fireworks/no` marks the tab title with a dot until it is focused (VS Code has no way to flash the window) |
+| Annotations | `AddAnnotation=` and `AddHiddenAnnotation=` mark text with a dotted underline and a hover tooltip; `AddAnnotation` also shows the message once. They follow their text through scrolling and resizing, but are lost on a reload, and are not made or drawn on the alternate screen (full-screen programs). At most 256 per tab |
+| Needing consent | `File=...;inline=0` (and the multipart form) offers a file, and `OpenURL=:<base64>` a web address; see Security |
+| OSC 50 | `OSC 50 ; ? ST` answers `<family>:size=<n>`; `OSC 50 ; <family>:size=<n> ST` sets the font; `#+n`, `#-n`, `#0`, `#<n>` step the size, reset it or pick a bundled family; Konsole's `CursorShape=`, `BlinkingCursorEnabled=`, `CustomCursorColor=`, `UseCustomCursorColor=` set the cursor |
+
+`UnicodeVersion` is accepted and ignored (there is one width table), as are `ShellIntegrationVersion` and the key labels, badges and buttons that iTerm2 has and this terminal does not.
+
+### Settings profiles
+
+A settings profile is a named object of appearance settings that a tab can switch to without touching your settings. Define them in `settings.json` (they sync with Settings Sync):
+
+```jsonc
+"codeGty.settingsProfiles": {
+  "Presenter": { "codeGty.fontSize": 22, "terminal.integrated.lineHeight": 1.2 },
+  "Light":     { "codeGty.colors": { "background": "#fdfdfd", "foreground": "#222" } }
+},
+"codeGty.settingsProfile": ""   // what new tabs start with; empty for none
+```
+
+A tab uses your settings, then its profile, then its own changes (`gty set`, OSC 50, `SetColors`). Switching profile removes the tab's own changes to the keys the profile sets. Only the appearance keys apply (`codeGty.fontFamily`, `codeGty.fontSize`, `codeGty.colors`, `codeGty.highlightCursorLine` and the `terminal.integrated` font, cursor, scrollback, contrast, glyph and bell settings), so a whole `settings.json` works as a profile file. A profile is named by a spec:
+
+| Spec | Source |
+| --- | --- |
+| `<name>`, `NAME:<name>` | `codeGty.settingsProfiles` |
+| `SETTINGS_PATH:<path>` | a JSON file (comments allowed), absolute path, up to 1 MiB, read on the machine the terminal runs on (the remote, in Remote and code-server) |
+| `SETTINGS_PTR:<path>:<pointer>` | an object inside a JSON file, by [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) (`:` in it as `%3A`) |
+| `SETTINGS_INLINE:<base64 JSON>` | the object itself |
+
+Switch with **Ghostty: Switch Settings Profile…** (the names, *None*, or *From File…*), `OSC 1337 ; SetProfile=<spec> ST`, or `gty profile`. The tab's title shows the active profile (`bash — Presenter`). **Ghostty: Reset Terminal Settings** returns the tab to the profile it started with and removes its own changes, without touching the screen; `ESC c` (RIS) does the same and resets the screen. A tab that never switched follows `codeGty.settingsProfile` as it changes. Extensions get `onDidChangeSettingsProfile`.
+
+### `gty` in VS Code's terminals
+
+With `codeGty.cli` on (the default), new terminals have a `gty` command, which changes the terminal it runs in:
+
+```sh
+gty font "Fira Code" --size 14    # this tab only (also --bigger, --smaller, --reset)
+gty set cursorStyle underline     # a short name or a full key; the value is JSON, else a string
+gty get [KEY] [--json]            # the value and where it comes from (override, profile, settings, default)
+gty unset KEY                     # or --all
+gty profile Presenter             # or ./team.json#/presenter, or --clear; alone: the active one and the names
+gty set fontSize 16 --persist     # save it to your settings (--persist=user or =workspace)
+```
+
+The command is a shim that runs this extension's sidecar (`gty-sidecar ctl`), and is added to the *end* of `PATH`, so an installed gty app's `gty` wins; it answers only these commands. It talks through the terminal, so it works over SSH, in `sudo`, in containers and inside tmux (`set -g allow-passthrough on`). `gty get` reads the keys a tab can change (`font`, `size`, `lineHeight`, `letterSpacing`, `fontWeight`, `fontWeightBold`, `cursorStyle`, `cursorBlinking`, `cursorWidth`, `drawBoldTextInBrightColors`, `minimumContrastRatio`, `customGlyphs`, `scrollback`, `colors`, `highlightCursorLine`, `bell`) and a few read-only policy settings, nothing else. Exit codes: 0 done, 1 refused (the message says why), 2 usage, 3 not in a code-gty terminal. The command names are provisional.
+
+A saved change goes to the scope the value comes from now (workspace if set there, else user), or the one you name. `gty font X --persist` writes `codeGty.fontFamily`, so VS Code's built-in terminal is not changed; keys with no `codeGty.*` twin, such as `lineHeight`, write `terminal.integrated.*`, which the built-in terminal also follows.
 
 ## Shell integration
 
@@ -81,6 +138,12 @@ Ctrl+click (Cmd+click on macOS) opens:
 | `codeGty.answerback` | Reply to ENQ (default empty) |
 | `codeGty.term` | Value of `TERM` (default `xterm-256color`) |
 | `codeGty.retainContextWhenHidden` | Keep background tabs alive in memory (default on; off saves memory and redraws the tab exactly when shown) |
+| `codeGty.settingsProfiles`, `codeGty.settingsProfile` | Named settings profiles, and the one new terminals start with (see Settings profiles) |
+| `codeGty.programSettings` | What programs may do to a terminal's settings: `save` (default), `tab` or `off` (see Security) |
+| `codeGty.downloads` | Files programs offer with `OSC 1337 ; File=...;inline=0`: `ask` (default) or `off` |
+| `codeGty.openUrl` | Addresses programs ask to open with `OSC 1337 ; OpenURL=`: `ask` (default) or `off` |
+| `codeGty.highlightCursorLine` | Draw a band behind the cursor's row (default off) |
+| `codeGty.cli` | Put the `gty` command on `PATH` in new terminals (default on) |
 | `codeGty.flowControlWindow`, `codeGty.replayBufferSize` | Output tuning |
 
 ### Fonts
@@ -104,6 +167,16 @@ Installed fonts work in desktop VS Code and VSCodium. In code-server, only fonts
 
 - Middle-click paste and the Linux primary selection.
 - `terminal.integrated.gpuAcceleration`: the terminal draws with canvas 2D.
+
+## Security
+
+Any output can contain a sequence: a `cat`ed file, a remote host, a replayed log. So what a sequence may do is limited:
+
+- **Queries** answer only fixed values (no environment, no files).
+- **Changing a tab's look** (`SetColors`, `CursorShape`, OSC 50, `SetProfile`, `gty set`) affects that tab only, and only the appearance settings above. `codeGty.programSettings` set to `tab` refuses every save, and `off` refuses every change (queries still answer). Shell, `env`, keys, clipboard policy, `sidecarPath` and the viewer cannot be changed by a sequence.
+- **Saving** needs proof, never a click. The `gty` command first asks the tab for a one-time challenge (10 seconds, used once, in that tab only) and signs its request with HMAC-SHA256 over it, using either the **local secret** (`ctl-v1.key` in the sidecar's per-user directory, owner-only: proves `gty` runs on the terminal's machine as you, which holds in Remote and code-server, where that is the remote) or the session's **token** (`GTY_CTL_TOKEN`, in the shell's environment: for other machines, containers and other users, forwarded with `ssh -o SendEnv=GTY_CTL_TOKEN`). Neither is ever written to the terminal, a captured request cannot be replayed or altered, and output that is only `cat`ed cannot read the challenge, which comes back on the terminal's input. Without proof the change applies to the tab and is not saved. A program in your shell that can read the token can save settings; that is the trust you give by forwarding it.
+- **Downloads and links** need a click. `codeGty.downloads` shows a message naming the file and its size, and **Save…** opens the save dialog (on the machine the extension runs on, so the remote one in Remote and code-server); files over 16 MB are refused, and names are made safe. `codeGty.openUrl` shows the whole address, and **Open** opens it through VS Code; only `http` and `https`. One request waits at a time per tab. `codeGty.programSettings` does not govern these two: they change no setting and have their own `off`.
+- **Files read for profiles** (`SETTINGS_PATH`, `SETTINGS_PTR`) must be absolute, regular, up to 1 MiB, and their contents are never sent back. Known limit: a request from any output, with a file spec, can still learn whether a path exists and is JSON, and the names (up to 32) of a JSON file's top-level keys. `codeGty.programSettings: "off"` closes this.
 
 ## Known limitations
 
@@ -137,7 +210,7 @@ api.onDidReceiveSequence(({ terminal, id, content }) => {
 });
 ```
 
-The commands `codeGty.sendText` (`{ text, addNewLine }`) and `codeGty.new` can also be called with `vscode.commands.executeCommand`.
+The command `codeGty.new` and the unlisted `sendText` command (with `{ text, addNewLine }`, under the same `codeGty.` prefix) can also be called with `vscode.commands.executeCommand`.
 
 ## Privacy
 

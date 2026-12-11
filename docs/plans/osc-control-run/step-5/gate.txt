@@ -1,0 +1,16 @@
+=== G-ts (2026-12-10T11:29:10+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 10s
+
+=== G-docker-unit (2026-12-10T11:29:10+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 73s
+
+=== G-termseq (2026-12-10T11:29:10+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/sidecar && cargo build && cd ../extension && GTY_TERMSEQ=1 npm run test:conformance
+GATE G-termseq PASS rc=0 7s
+
+=== G-termseq(5): harness ran ('ok 52 …expected results'); no new rows (observed id, D-3-17); effect in profile.test.ts
+=== test-diff check: no tracked test lines removed; realSession.ts helper gains readText; no .skip/todo/#[ignore]. PASS
+=== dependency check: package-lock, Cargo.* unchanged. PASS
+=== note: app/src/main.rs changed again and not compiled until step 6b's G-docker-app (D-4-14)

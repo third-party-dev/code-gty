@@ -1,0 +1,20 @@
+=== G-ts (2026-12-10T11:16:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 10s
+
+=== G-docker-unit (2026-12-10T11:16:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 71s
+
+=== G-docker-conf (2026-12-10T11:16:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-conformance .
+GATE G-docker-conf PASS rc=0 115s
+
+=== G-termseq (2026-12-10T11:16:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/sidecar && cargo build && cd ../extension && GTY_TERMSEQ=1 npm run test:conformance
+GATE G-termseq PASS rc=0 6s
+
+=== G-termseq(4): harness ran ('ok 49 …expected results'); no new rows (observed ids, D-3-17); effects in info.test.ts (10 tests, run in G-docker-conf)
+=== test-diff check: no tracked test lines removed; untracked tests from steps 1-3 unchanged except realSession.ts (fake-platform helper: 5 no-op stub lines replaced by recording versions, no assertions). No .skip/todo/#[ignore]. PASS
+=== dependency check: no new dependency (package-lock, Cargo.* unchanged). PASS
+=== note: app/src/main.rs changed but no step-4 gate builds the app crate; first checked by G-docker-app in step 6b (D-4-14)

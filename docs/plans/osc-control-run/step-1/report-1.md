@@ -1,0 +1,39 @@
+## Report (step 1, attempt 1, step agent opus / high)
+- status: DONE
+- files:
+  - created: extension/src/core/control.ts
+  - created: extension/test/unit/control.test.ts
+  - created: extension/test/unit/sessionSettings.test.ts
+  - created: extension/test/unit/controlFacts.test.ts
+  - changed: extension/src/core/config.ts (`buildWebviewConfig(settings, platform, layers?)` reads through `layeredReader`; its clamps and weight check now come from control.ts's `LIMITS`, `clamp` and `isFontWeightString`, with the same values and behaviour)
+  - changed: extension/src/core/platform.ts (`webviewConfig(layers?: SettingsLayers)`)
+  - changed: extension/src/terminalConfig.ts (VS Code `webviewConfig(layers?)`)
+  - changed: extension/native/platform.ts (native `webviewConfig(layers)`)
+  - changed: extension/src/core/session.ts (`overrides`, `profile`, `startProfile`; `config()` used everywhere `platform.webviewConfig()` was; `setOverride`, `unsetOverride`, `clearOverrides`, `switchProfile`, `settingsProfile`, `settingsOverrides`; start profile on spawn; RIS rule in the `reset` effect; checkpoint meta fields, restored on claim)
+  - changed: extension/src/core/sidecarClient.ts (`SessionInfo.meta` type gains `overrides`, `profile`, `startProfile` as `unknown`)
+  - changed by the required `npm run build`, not edited by hand: app/assets/app.js and app.js.map. They are tracked in git and are the native page bundle, which now includes control.ts. The build also wrote extension/dist/ (ignored by git).
+- tests added or changed: no existing test was changed. Added 22 tests; the unit suite is now 92, all passing.
+  - control.test.ts (13): the key list and short names; key lookup (short, full, `colors.<name>`, `notAllowed`/`unknownKey`); value checks at the clamp bounds; setting and unsetting overrides, including single colours; layer order; per-colour merge of `codeGty.colors`; profile switch keeps the overrides for keys the profile does not set (including per colour, and `--clear` removes none); profile key filtering and `ignored`; spec parser for every row of §6.2 (Windows, `C:/` and UNC paths, `%3A`/`%3a`, `~0`/`~1`, empty pointer, relative/`~` rejected, other `UPPER_CASE:` prefixes give `unsupportedSpec` naming the prefix); absolute paths; spec resolution (names, `NAME:`, inline JSONC, files, pointers, error codes); the RFC 6901 examples; JSONC.
+  - sessionSettings.test.ts (6, real engine with fake platform, view and sidecar): start profile, with overrides winning over it; no or unknown start profile; switch keeps other overrides; RIS clears overrides and goes back to the start profile, DECSTR does not, and the config reaches the page after the RIS output; RIS with no start profile; checkpoint meta round trip through a claim (including an old meta with no settings fields, and restored values checked again).
+  - controlFacts.test.ts (4): pins the libghostty-vt facts below.
+- checks run: `npm ci` → 0; `npm run typecheck` → 0; `npm run lint` → 0; `npm run build` → 0 (webview.js 222,263 bytes, budget 250,000); `npm run test:unit` → 92 pass, 0 fail, 0 skipped
+- decisions: D-1-1 … D-1-19, recorded in full in docs/plans/osc-control-decisions.md.
+- facts found:
+  - Fact 2 is only half true.
+    - OSC 50: every form (`?`, `family[:size=n]`, `xft:`, `#±n`, `#0`, `#`, `#n`, and the Konsole keys) reaches `unknownSequence`, with both ST and BEL. libghostty-vt does not parse it.
+    - OSC 1337 does NOT reach `unknownSequence`. libghostty-vt consumes every `1337;…` body itself and drops it silently: ReportCellSize, Capabilities, ReportVariable, SetColors, CursorShape, SetProfile, SetMark, `Gty.Ctl=`, unknown keys, and the rest.
+    - Two have effects already: `CurrentDir=` fires `pwdChanged` (as OSC 7), and `Copy=:<b64>` fires `clipboardWrite` (location `standard`, text/plain), so it already goes through the `osc52` policy.
+    - Only the iTerm2-doc form without `;` (`1337SetProfile=x`) reaches `unknownSequence`.
+    - Per the §14.6 fallback, step 2 must classify OSC 1337 in HostEngine's `atOsc` branch before libghostty-vt sees it. Step 4 should know that CurrentDir and Copy already work through the existing effects.
+  - The `reset` effect fires on RIS (`ESC c`, also from the alternate screen) and not on DECSTR (`CSI ! p`). Confirmed, and pinned in controlFacts.test.ts.
+  - Tracked rows exist (for §5.3, §5.6, §14.6 and step 9).
+    - The libghostty-vt wasm exports tracked grid references, though vt/*.ts does not wrap them yet. Signatures found by experiment:
+      - `ghostty_terminal_grid_ref_track(terminal, const GhosttyPoint*, GhosttyTrackedGridRef* out)`
+      - `ghostty_tracked_grid_ref_point(tracked, GhosttyPointTag, GhosttyPointCoordinate* out)`
+      - `ghostty_tracked_grid_ref_has_value(tracked)`
+      - also `_set`, `_snapshot` and `_free`
+    - A tracked ref follows its text as it scrolls into history (its screen/history position stays put; the active position becomes NO_VALUE) and survives a resize. It goes empty (`has_value` 0) when its row is erased (RIS here).
+    - They are not part of engine snapshots, so the host and mirror engines would each have to keep their own, and checkpoints would not carry them.
+    - Prompt navigation (`scrollViewport({prompts})`) uses only OSC 133 row flags, with no API to flag a row as a non-prompt mark. So `SetMark` needs its own list of tracked refs (or the prompt-style fallback).
+    - So step 9 should not be `SKIPPED (fact)`: tracked positions are available.
+- deferred to a person: none for this step (everything is unit-tested headless).

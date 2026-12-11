@@ -1,0 +1,2925 @@
+diff --git a/extension/test/unit/session1337.test.ts b/extension/test/unit/session1337.test.ts
+new file mode 100644
+index 0000000..e979e07
+--- /dev/null
++++ b/extension/test/unit/session1337.test.ts
+@@ -0,0 +1,682 @@
++// Session information, clipboard, notifications and attention of OSC 1337
++// (PLAN-osc1337-osc50-control step 4, §5.3 and §5.4): the parsers, and the
++// session code with the real libghostty-vt engine and a fake platform, view
++// and sidecar.
++
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { buildWebviewConfig } from '../../src/core/config';
++import type { Disposable, MessageItem, Platform, TerminalView } from '../../src/core/platform';
++import { CreateOptions, SessionHost, TerminalSession } from '../../src/core/session';
++import type { Claimed, SidecarClient } from '../../src/core/sidecarClient';
++import type { HostEngine } from '../../src/engine/hostEngine';
++import { printedText } from '../../src/engine/hostEngine';
++import { classifyIterm, isLocalHost, MAX_USER_VAR_BYTES, MAX_USER_VARS, parseAttention, parseNotification, parseRemoteHost, parseUserVar } from '../../src/engine/iterm';
++import { encodeBase64 } from '../../src/shared/base64';
++import type { HostToWebview } from '../../src/shared/messages';
++
++const WASM = process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm');
++const vtModule = new WebAssembly.Module(readFileSync(WASM));
++const tick = () => new Promise((r) => setImmediate(r));
++const ESC = '\x1b';
++const ST = `${ESC}\\`;
++const BEL = '\x07';
++const b64 = (s: string) => encodeBase64(new TextEncoder().encode(s));
++const latin1 = (d: Uint8Array) => Buffer.from(d).toString('latin1');
++const bytes = (s: string) => new Uint8Array(Buffer.from(s, 'latin1'));
++const osc = (body: string) => `${ESC}]1337;${body}${ST}`;
++
++// ---- parsers -----------------------------------------------------------------------------
++
++test('RemoteHost: user@host, a bare host, clearing, and what is refused', () => {
++  assert.deepEqual(parseRemoteHost('alice@build-1.example.com'), { user: 'alice', host: 'build-1.example.com' });
++  assert.deepEqual(parseRemoteHost('build-1'), { user: '', host: 'build-1' });
++  assert.deepEqual(parseRemoteHost('a@b@host'), { user: 'a@b', host: 'host' });
++  assert.deepEqual(parseRemoteHost('u@[::1]'), { user: 'u', host: '[::1]' });
++  assert.equal(parseRemoteHost(''), 'clear');
++  assert.equal(parseRemoteHost(undefined), 'clear');
++  for (const v of ['u@', 'u@ho st', 'u@host/x', 'u\u0007@host', 'u@ho\u001bst', `u@${'h'.repeat(256)}`, `${'u'.repeat(129)}@h`, 'u v@h']) assert.equal(parseRemoteHost(v), undefined, JSON.stringify(v));
++});
++
++test('isLocalHost: this machine by short or full name, loopback; nothing without a local name', () => {
++  assert.ok(isLocalHost('Dev-Box', 'dev-box'));
++  assert.ok(isLocalHost('dev-box.example.com', 'dev-box'));
++  assert.ok(isLocalHost('dev-box', 'DEV-BOX.corp'));
++  assert.ok(isLocalHost('localhost', undefined));
++  assert.ok(isLocalHost('127.0.0.1', undefined));
++  assert.ok(isLocalHost('::1', 'x'));
++  assert.ok(!isLocalHost('other', 'dev-box'));
++  assert.ok(!isLocalHost('dev-box', undefined));
++  assert.ok(!isLocalHost('dev-box', ''));
++  assert.ok(!isLocalHost('10.0.0.1', 'dev-box'));
++});
++
++test('SetUserVar: name=base64, UTF-8, the 4 KiB cap, invalid forms', () => {
++  assert.deepEqual(parseUserVar(`a=${b64('héllo')}`), { kind: 'set', name: 'a', value: 'héllo' });
++  assert.deepEqual(parseUserVar('empty='), { kind: 'set', name: 'empty', value: '' });
++  assert.deepEqual(parseUserVar(`a.b-c=${b64('x=y')}`), { kind: 'set', name: 'a.b-c', value: 'x=y' });
++  assert.deepEqual(parseUserVar(`a=${b64('x'.repeat(MAX_USER_VAR_BYTES))}`), { kind: 'set', name: 'a', value: 'x'.repeat(MAX_USER_VAR_BYTES) });
++  assert.equal(parseUserVar(`a=${b64('x'.repeat(MAX_USER_VAR_BYTES + 1))}`).kind, 'tooLarge');
++  assert.equal(parseUserVar(`a=${'A'.repeat(100000)}`).kind, 'tooLarge');
++  for (const v of [undefined, '', 'novalue', '=abc', `${'n'.repeat(129)}=YQ==`, 'a\u0001b=YQ==']) assert.equal(parseUserVar(v).kind, 'invalid', String(v));
++});
++
++test('Notification: base64 values in any key order, plain text as a fallback, nothing to show', () => {
++  assert.deepEqual(parseNotification(`title=${b64('T')};subtitle=${b64('S')};message=${b64('héllo wörld')}`), { title: 'T', subtitle: 'S', message: 'héllo wörld' });
++  assert.deepEqual(parseNotification(`message=${b64('a;b=c')};title=${b64('Title')}`), { title: 'Title', subtitle: '', message: 'a;b=c' });
++  assert.deepEqual(parseNotification(`message=${b64('M')};image=/tmp/x.png`), { title: '', subtitle: '', message: 'M' });
++  assert.deepEqual(parseNotification(b64('bare message')), { title: '', subtitle: '', message: 'bare message' });
++  // Not base64 of text: as written.
++  assert.deepEqual(parseNotification('title=Build;message=done in 4s'), { title: 'Build', subtitle: '', message: 'done in 4s' });
++  assert.deepEqual(parseNotification('just text'), { title: '', subtitle: '', message: 'just text' });
++  assert.deepEqual(parseNotification(`message=${b64('\u0001\u0002\u0003\u0004')}`), { title: '', subtitle: '', message: b64('\u0001\u0002\u0003\u0004') });
++  assert.equal(parseNotification(''), undefined);
++  assert.equal(parseNotification(undefined), undefined);
++  assert.equal(parseNotification('image=x'), undefined);
++});
++
++test('RequestAttention values', () => {
++  assert.equal(parseAttention('yes'), 'yes');
++  assert.equal(parseAttention('once'), 'once');
++  assert.equal(parseAttention('fireworks'), 'fireworks');
++  assert.equal(parseAttention('no'), 'no');
++  assert.equal(parseAttention('YES'), 'yes');
++  assert.equal(parseAttention('true'), 'yes');
++  assert.equal(parseAttention('false'), 'no');
++  assert.equal(parseAttention('maybe'), undefined);
++  assert.equal(parseAttention(undefined), undefined);
++});
++
++test('the classifier hands the new commands to the session as control, split across chunks too', () => {
++  const body = (s: string) => new TextEncoder().encode(`1337;${s}${ST}`);
++  for (const [text, key] of [['SetMark', 'SetMark'], ['RemoteHost=u@h', 'RemoteHost'], ['SetUserVar=a=YQ==', 'SetUserVar'], ['CopyToClipboard=', 'CopyToClipboard'], ['EndCopy', 'EndCopy'], ['Notification=message=m', 'Notification'], ['RequestAttention=yes', 'RequestAttention']] as const) {
++    const c = classifyIterm(body(text));
++    assert.ok(typeof c === 'object', text);
++    assert.deepEqual(c.command, { kind: 'control', key, value: text.includes('=') ? text.slice(key.length + 1) : undefined });
++    assert.equal(classifyIterm(body(text).subarray(0, body(text).length - 3)), 'incomplete', text);
++  }
++});
++
++test('printedText drops escape sequences and control characters, keeps tabs and line ends', () => {
++  assert.equal(printedText(`a\r\nb\t${ESC}[1;31mred${ESC}[0m\r\n${ESC}]0;title${BEL}c\x00\x07${ESC}(Bd`), 'a\nb\tred\ncd');
++  assert.equal(printedText(`x${ESC}]8;;http://u${ST}link${ESC}]8;;${ST}`), 'xlink');
++});
++
++// ---- a session ---------------------------------------------------------------------------
++
++class FakeView implements TerminalView {
++  active = true;
++  visible = true;
++  title = '';
++  posts: HostToWebview[] = [];
++  private onMsg: ((raw: unknown) => void) | undefined;
++  private onDisp: (() => void) | undefined;
++  private onState: ((s: { active: boolean; visible: boolean }) => void) | undefined;
++  post(msg: HostToWebview): void {
++    this.posts.push(msg);
++  }
++  reveal(): void {
++    this.revealed++;
++  }
++  revealed = 0;
++  dispose(): void {
++    this.onDisp?.();
++  }
++  onMessage(fn: (raw: unknown) => void): Disposable {
++    this.onMsg = fn;
++    return { dispose: () => undefined };
++  }
++  onViewState(fn: (s: { active: boolean; visible: boolean }) => void): Disposable {
++    this.onState = fn;
++    return { dispose: () => undefined };
++  }
++  onDispose(fn: () => void): Disposable {
++    this.onDisp = fn;
++    return { dispose: () => undefined };
++  }
++  send(msg: unknown): void {
++    this.onMsg?.(msg);
++  }
++  setState(active: boolean): void {
++    this.active = active;
++    this.onState?.({ active, visible: true });
++  }
++}
++
++class FakeSidecar {
++  readonly persistent = true;
++  spawned = 0;
++  inputs: string[] = [];
++  checkpoints: { id: number; meta: Record<string, unknown> }[] = [];
++  claimed: Claimed | undefined;
++  allocateId(): number {
++    return 7;
++  }
++  spawnSession(): void {
++    this.spawned++;
++  }
++  input(_id: number, d: Uint8Array | string): void {
++    this.inputs.push(typeof d === 'string' ? d : latin1(d));
++  }
++  resize(): void {}
++  ack(): void {}
++  kill(): void {}
++  forget(): void {}
++  queryProcess(): void {}
++  decode(): Promise<undefined> {
++    return Promise.resolve(undefined);
++  }
++  checkpoint(id: number, _position: number, meta: object): void {
++    this.checkpoints.push({ id, meta: JSON.parse(JSON.stringify(meta)) });
++  }
++  claim(): Promise<Claimed | undefined> {
++    return Promise.resolve(this.claimed);
++  }
++}
++
++interface Env {
++  hostname: string | undefined;
++  windowFocused: boolean;
++  clipboard: string[];
++  links: { kind: string; text: string }[];
++  messages: string[];
++  attention: string[];
++  userVars: { name: string; value: string }[];
++  logs: string[];
++}
++
++function makeSession(settings: Record<string, unknown>, sidecar: FakeSidecar, env: Env, options: CreateOptions = {}) {
++  const read = (section: string, key: string) => settings[`${section}.${key}`];
++  const log = { info: (m: string) => void env.logs.push(m), warn: (m: string) => void env.logs.push(m), error: (m: string) => void env.logs.push(m) };
++  const platform: Platform = {
++    os: 'linux',
++    setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
++    terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
++    webviewConfig: (layers) => buildWebviewConfig(read, 'linux', layers),
++    workspaceName: 'ws',
++    log,
++    clipboard: { readText: async () => '', writeText: async (t) => void env.clipboard.push(t) },
++    windowFocused: () => env.windowFocused,
++    colorScheme: () => 'dark',
++    showMessage: <T extends MessageItem>(_l: 'info' | 'warning', text: string) => {
++      env.messages.push(text);
++      return Promise.resolve<T | undefined>(undefined);
++    },
++    progress: () => ({ report: () => undefined, done: () => undefined }),
++    openLink: async (kind, text) => void env.links.push({ kind, text }),
++    setTabColor: () => undefined,
++    hostname: () => env.hostname,
++    requestAttention: (kind) => void env.attention.push(kind),
++  };
++  const host: SessionHost = {
++    platform,
++    extensionVersion: 'test',
++    log,
++    sidecar: async () => sidecar as unknown as SidecarClient,
++    vtModule: () => vtModule,
++    planLaunch: () => ({ shell: { command: '/bin/sh', args: [] }, env: {}, cwd: '/', shellIntegration: false }),
++    onSessionFocused: () => undefined,
++    onSessionClosed: () => undefined,
++    onSequence: () => undefined,
++    onStatusChanged: () => undefined,
++    onUserVar: (_s, name, value) => void env.userVars.push({ name, value }),
++    reopen: () => undefined,
++    shuttingDown: false,
++  };
++  const view = new FakeView();
++  return { session: new TerminalSession(host, view, 1, options, !!options.claim), view };
++}
++
++async function start(settings: Record<string, unknown> = {}, opts: { hostname?: string | undefined; windowFocused?: boolean; sidecar?: FakeSidecar; options?: CreateOptions } = {}) {
++  const sidecar = opts.sidecar ?? new FakeSidecar();
++  const env: Env = { hostname: 'dev-box.corp', windowFocused: true, clipboard: [], links: [], messages: [], attention: [], userVars: [], logs: [], ...('hostname' in opts ? { hostname: opts.hostname } : {}), ...(opts.windowFocused === undefined ? {} : { windowFocused: opts.windowFocused }) };
++  const s = makeSession(settings, sidecar, env, opts.options);
++  s.view.send({ type: 'ready' });
++  s.view.send({ type: 'resize', cols: 80, rows: 24, cellWidth: 9, cellHeight: 18 });
++  for (let i = 0; i < 200 && !(s.session.id !== 0 && (sidecar.spawned > 0 || sidecar.claimed)); i++) await tick();
++  await tick();
++  const engine = () => (s.session as unknown as { engine: HostEngine }).engine;
++  let seen = s.view.posts.length;
++  return {
++    ...s,
++    sidecar,
++    env,
++    engine,
++    feed: (text: string) => s.session.onOutput(bytes(text)),
++    forwarded: () => {
++      const outs = s.view.posts.slice(seen).filter((p): p is Extract<HostToWebview, { type: 'output' }> => p.type === 'output');
++      seen = s.view.posts.length;
++      return { text: outs.map((o) => latin1(o.data)).join(''), injectedOnly: outs.filter((o) => o.ack === false).map((o) => latin1(o.data)).join('').replaceAll('\x18', '') };
++    },
++    replies: () => sidecar.inputs.splice(0),
++    /** ReportVariable for `name`: the decoded value. */
++    variable: (name: string) => {
++      sidecar.inputs.length = 0;
++      s.session.onOutput(bytes(osc(`ReportVariable=${b64(name)}`)));
++      const r = sidecar.inputs.splice(0).join('');
++      const m = /^\x1b\]1337;ReportVariable=([A-Za-z0-9+/=]*)\x1b\\$/.exec(r);
++      assert.ok(m, `no ReportVariable reply for ${name}: ${JSON.stringify(r)}`);
++      return Buffer.from(m[1], 'base64').toString('utf8');
++    },
++    close: () => {
++      s.session.kill();
++      s.view.dispose();
++    },
++  };
++}
++
++// ---- CurrentDir ---------------------------------------------------------------------------
++
++test('CurrentDir sets the tab cwd like OSC 7, is persisted, and is what ReportVariable path says', async () => {
++  const s = await start();
++  s.feed(osc('CurrentDir=/home/me/project'));
++  assert.equal(s.session.cwd, '/home/me/project');
++  assert.equal(s.variable('path'), '/home/me/project');
++  assert.equal(s.variable('session.path'), '/home/me/project');
++  const persisted = s.view.posts.filter((p) => p.type === 'persist').at(-1);
++  assert.equal((persisted as { state: { cwd?: string } }).state.cwd, '/home/me/project');
++  // The same as OSC 7.
++  s.feed(`${ESC}]7;file://dev-box/tmp/x${ST}`);
++  assert.equal(s.session.cwd, '/tmp/x');
++  // Not a path: ignored.
++  s.feed(osc('CurrentDir=relative/dir'));
++  assert.equal(s.session.cwd, '/tmp/x');
++  s.close();
++});
++
++// ---- RemoteHost ---------------------------------------------------------------------------
++
++test('RemoteHost is stored, read back as hostname and username, and cleared by an empty one', async () => {
++  const s = await start();
++  assert.equal(s.variable('hostname'), '');
++  assert.equal(s.variable('username'), '');
++  s.feed(osc('RemoteHost=alice@build-7.example.com'));
++  assert.equal(s.variable('hostname'), 'build-7.example.com');
++  assert.equal(s.variable('username'), 'alice');
++  assert.equal(s.variable('session.hostname'), 'build-7.example.com');
++  assert.deepEqual(s.session.remote, { user: 'alice', host: 'build-7.example.com' });
++  s.feed(osc('RemoteHost=bad host/x'));
++  assert.equal(s.variable('hostname'), 'build-7.example.com');
++  s.feed(osc('RemoteHost='));
++  assert.equal(s.variable('hostname'), '');
++  assert.equal(s.session.remote, undefined);
++  s.close();
++});
++
++test('file links are not opened locally while the shell is on another machine; web links are', async () => {
++  const s = await start();
++  const click = (kind: 'url' | 'file', text: string) => {
++    s.view.send({ type: 'openLink', kind, text });
++    return tick();
++  };
++  await click('file', '/etc/hosts');
++  assert.deepEqual(s.env.links, [{ kind: 'file', text: '/etc/hosts' }]);
++  s.feed(osc('RemoteHost=alice@build-7.example.com'));
++  await click('file', '/etc/passwd');
++  await click('url', 'https://example.com/');
++  assert.deepEqual(s.env.links.slice(1), [{ kind: 'url', text: 'https://example.com/' }]);
++  assert.ok(s.env.logs.some((l) => l.includes('build-7.example.com') && l.includes('/etc/passwd')));
++  // Back on this machine, by short name, full name or localhost.
++  for (const h of ['bob@dev-box', 'bob@DEV-BOX.corp', 'localhost']) {
++    s.feed(osc('RemoteHost=build-7'));
++    s.feed(osc(`RemoteHost=${h}`));
++    s.env.links.length = 0;
++    await click('file', '/home/x');
++    assert.deepEqual(s.env.links, [{ kind: 'file', text: '/home/x' }], h);
++  }
++  // Cleared.
++  s.feed(osc('RemoteHost=other-host'));
++  s.feed(osc('RemoteHost='));
++  s.env.links.length = 0;
++  await click('file', '/home/y');
++  assert.equal(s.env.links.length, 1);
++  s.close();
++});
++
++test('a platform that cannot name its host opens no file link for a RemoteHost', async () => {
++  const s = await start({}, { hostname: undefined });
++  s.feed(osc('RemoteHost=bob@dev-box'));
++  s.view.send({ type: 'openLink', kind: 'file', text: '/home/x' });
++  await tick();
++  assert.deepEqual(s.env.links, []);
++  s.feed(osc('RemoteHost=bob@localhost'));
++  s.view.send({ type: 'openLink', kind: 'file', text: '/home/x' });
++  await tick();
++  assert.equal(s.env.links.length, 1);
++  s.close();
++});
++
++// ---- SetUserVar ---------------------------------------------------------------------------
++
++test('SetUserVar is stored, read back with user.<name>, and reported as an event', async () => {
++  const s = await start();
++  assert.equal(s.variable('user.foo'), '');
++  s.feed(osc(`SetUserVar=foo=${b64('bar baz')}`));
++  assert.equal(s.variable('user.foo'), 'bar baz');
++  assert.equal(s.variable('session.user.foo'), 'bar baz');
++  assert.deepEqual(s.env.userVars, [{ name: 'foo', value: 'bar baz' }]);
++  assert.deepEqual(s.session.userVariables, { foo: 'bar baz' });
++  // Same value again: no event. A new value: one.
++  s.feed(osc(`SetUserVar=foo=${b64('bar baz')}`));
++  s.feed(osc(`SetUserVar=foo=${b64('änderung')}`));
++  assert.deepEqual(s.env.userVars.map((e) => e.value), ['bar baz', 'änderung']);
++  assert.equal(s.variable('user.foo'), 'änderung');
++  // BEL as well as ST; invalid ones change nothing.
++  s.feed(`${ESC}]1337;SetUserVar=bel=${b64('1')}${BEL}`);
++  assert.equal(s.variable('user.bel'), '1');
++  s.feed(osc('SetUserVar=novalue'));
++  s.feed(osc('SetUserVar==abc'));
++  assert.deepEqual(Object.keys(s.session.userVariables), ['foo', 'bel']);
++  // Names that look like object internals are plain names.
++  s.feed(osc(`SetUserVar=__proto__=${b64('p')}`));
++  assert.equal(s.variable('user.__proto__'), 'p');
++  assert.equal(s.variable('user.toString'), '');
++  // The sequence is consumed: nothing of it reaches the screen.
++  assert.equal(s.engine().screenText().trim(), '');
++  s.close();
++});
++
++test('SetUserVar caps: 64 variables, 4 KiB each; existing ones can still change', async () => {
++  const s = await start();
++  for (let i = 0; i < MAX_USER_VARS; i++) s.feed(osc(`SetUserVar=v${i}=${b64(String(i))}`));
++  assert.equal(Object.keys(s.session.userVariables).length, MAX_USER_VARS);
++  s.feed(osc(`SetUserVar=extra=${b64('x')}`));
++  assert.equal(s.variable('user.extra'), '');
++  assert.equal(Object.keys(s.session.userVariables).length, MAX_USER_VARS);
++  assert.ok(s.env.logs.some((l) => l.includes('extra') && l.includes('refused')));
++  s.feed(osc(`SetUserVar=v3=${b64('changed')}`));
++  assert.equal(s.variable('user.v3'), 'changed');
++  // Over 4 KiB: refused, the old value stays; exactly 4 KiB is fine.
++  s.feed(osc(`SetUserVar=v3=${b64('y'.repeat(MAX_USER_VAR_BYTES + 1))}`));
++  assert.equal(s.variable('user.v3'), 'changed');
++  s.feed(osc(`SetUserVar=v3=${b64('y'.repeat(MAX_USER_VAR_BYTES))}`));
++  assert.equal(s.variable('user.v3').length, MAX_USER_VAR_BYTES);
++  s.close();
++});
++
++test('RemoteHost and user variables are in the checkpoint, and a claimed tab has them again', async () => {
++  const a = await start();
++  a.feed(osc('RemoteHost=carol@far.example.com'));
++  a.feed(osc(`SetUserVar=k=${b64('v')}`));
++  a.session.checkpointNow();
++  const meta = a.sidecar.checkpoints.at(-1)!.meta;
++  assert.deepEqual(meta.remoteHost, { user: 'carol', host: 'far.example.com' });
++  assert.deepEqual(meta.userVars, { k: 'v' });
++  a.close();
++  const sidecar = new FakeSidecar();
++  sidecar.claimed = { cols: 80, rows: 24, pid: 1, exact: false, exited: false, meta: meta as Claimed['meta'], data: new Uint8Array() };
++  const b = await start({}, { sidecar, options: { claim: 7 } });
++  assert.equal(b.variable('hostname'), 'far.example.com');
++  assert.equal(b.variable('username'), 'carol');
++  assert.equal(b.variable('user.k'), 'v');
++  b.view.send({ type: 'openLink', kind: 'file', text: '/x' });
++  await tick();
++  assert.deepEqual(b.env.links, []);
++  b.close();
++  // A damaged checkpoint is checked again, not trusted.
++  const bad = new FakeSidecar();
++  bad.claimed = { cols: 80, rows: 24, pid: 1, exact: false, exited: false, meta: { remoteHost: { host: 'a b/c' }, userVars: { ok: 'fine', n: 5, 'bad\u0001': 'x', big: 'z'.repeat(5000) } } as Claimed['meta'], data: new Uint8Array() };
++  const c = await start({}, { sidecar: bad, options: { claim: 7 } });
++  assert.equal(c.session.remote, undefined);
++  assert.deepEqual(c.session.userVariables, { ok: 'fine' });
++  c.close();
++});
++
++// ---- SetMark -----------------------------------------------------------------------------
++
++test('SetMark adds the cursor line to command navigation, in both engines, with no event for the program', async () => {
++  const s = await start();
++  s.forwarded();
++  for (let i = 0; i < 60; i++) {
++    s.feed(`line${i}\r\n`);
++    if (i === 9 || i === 29) s.feed(osc('SetMark'));
++  }
++  const e = s.engine();
++  // The injected prompt mark.
++  assert.ok(s.forwarded().text.includes(`${ESC}]133;A${ST}`));
++  assert.equal((s.session as unknown as { sawPrompt: boolean }).sawPrompt, false);
++  assert.equal(s.session.lastExitCode, undefined);
++  const offset = () => e.term.scrollbar.offset;
++  e.term.scrollViewport({ prompts: -1 });
++  // The marks are on the lines after line9 and line29: rows 10 and 30.
++  assert.equal(offset(), 30);
++  e.term.scrollViewport({ prompts: -1 });
++  assert.equal(offset(), 10);
++  e.term.scrollViewport({ prompts: 1 });
++  assert.equal(offset(), 30);
++  s.close();
++});
++
++test('SetMark is an ordinary prompt mark for the page too: the same bytes reach the mirror', async () => {
++  const s = await start();
++  s.forwarded();
++  s.feed(`a\r\n${osc('SetMark')}b`);
++  const f = s.forwarded();
++  assert.equal(f.injectedOnly, `${ESC}]133;A${ST}`);
++  assert.ok(f.text.startsWith(`a\r\n${ESC}]${'\x18'}${ESC}]133;A`));
++  assert.ok(f.text.endsWith('b'));
++  s.close();
++});
++
++test('SetMark in the middle of a line marks that line and does not split it; at column 0 and the last column it is the plain mark', async () => {
++  const s = await start();
++  for (let i = 0; i < 40; i++) s.feed(`l${i}\r\n`);
++  s.forwarded();
++  s.feed(`abc${osc('SetMark')}def`);
++  assert.equal(s.forwarded().injectedOnly, `\r${ESC}]133;A${ST}${ESC}[4G`);
++  const e = s.engine();
++  assert.equal(e.term.cursorX, 6);
++  assert.ok(e.text().split('\n').includes('abcdef'));
++  // The row with the text is the mark.
++  s.feed('\r\n'.repeat(30));
++  e.term.scrollViewport({ prompts: -1 });
++  assert.equal(e.text().split('\n')[e.term.scrollbar.offset], 'abcdef');
++  s.feed('\r\n');
++  s.forwarded();
++  s.feed(osc('SetMark'));
++  assert.equal(s.forwarded().injectedOnly, `${ESC}]133;A${ST}`);
++  s.feed(`${'x'.repeat(79)}${osc('SetMark')}`);
++  assert.equal(s.forwarded().injectedOnly, `${ESC}]133;A${ST}`);
++  s.close();
++});
++
++test('SetMark on the alternate screen does nothing', async () => {
++  const s = await start();
++  s.feed(`${ESC}[?1049h`);
++  s.forwarded();
++  s.feed(osc('SetMark'));
++  assert.equal(s.forwarded().injectedOnly, '');
++  s.feed(`${ESC}[?1049l`);
++  s.feed(osc('SetMark'));
++  assert.equal(s.forwarded().injectedOnly, `${ESC}]133;A${ST}`);
++  s.close();
++});
++
++// ---- Copy and CopyToClipboard -------------------------------------------------------------
++
++test('Copy=:<b64> writes the clipboard under the osc52 policy (write and readWrite), not when off', async () => {
++  for (const [policy, expected] of [['write', ['hi there']], ['readWrite', ['hi there']], ['off', []]] as const) {
++    const s = await start({ 'codeGty.osc52': policy });
++    s.feed(osc(`Copy=:${b64('hi there')}`));
++    assert.deepEqual(s.env.clipboard, expected, policy);
++    s.close();
++  }
++});
++
++test('CopyToClipboard ... EndCopy: the text is shown and copied on EndCopy, without escape sequences', async () => {
++  const s = await start();
++  s.forwarded();
++  s.feed(osc('CopyToClipboard='));
++  s.feed(`first\r\n${ESC}[31msecond${ESC}[0m\r\n`);
++  assert.deepEqual(s.env.clipboard, []);
++  s.feed(`third${osc('EndCopy')}after`);
++  assert.deepEqual(s.env.clipboard, ['first\nsecond\nthird']);
++  // Still shown, and what follows is not collected.
++  assert.ok(s.engine().screenText().includes('first'));
++  assert.ok(s.engine().screenText().includes('thirdafter'));
++  s.feed(`more${osc('EndCopy')}`);
++  assert.equal(s.env.clipboard.length, 1);
++  s.close();
++});
++
++test('CopyToClipboard across chunks, with BEL, UTF-8 split between chunks, and a restart', async () => {
++  const s = await start();
++  s.feed(`${ESC}]1337;CopyToClipboard=${BEL}stale`);
++  s.feed(`${ESC}]1337;CopyToClipboard=${BEL}`);
++  const bytesOf = Buffer.from('é');
++  s.session.onOutput(Uint8Array.from([0x61, bytesOf[0]]));
++  s.session.onOutput(Uint8Array.from([bytesOf[1], 0x62]));
++  s.feed(`${ESC}]1337;EndCopy${BEL}`);
++  assert.deepEqual(s.env.clipboard, ['aéb']);
++  s.close();
++});
++
++test('CopyToClipboard writes nothing when osc52 is off, with a name, with no text, or without a start', async () => {
++  const off = await start({ 'codeGty.osc52': 'off' });
++  off.feed(`${osc('CopyToClipboard=')}text${osc('EndCopy')}`);
++  assert.deepEqual(off.env.clipboard, []);
++  off.close();
++  const s = await start();
++  s.feed(`${osc('CopyToClipboard=rule')}text${osc('EndCopy')}`);
++  s.feed(`${osc('CopyToClipboard=find')}text${osc('EndCopy')}`);
++  s.feed(`${osc('CopyToClipboard=')}${osc('EndCopy')}`);
++  s.feed(osc('EndCopy'));
++  assert.deepEqual(s.env.clipboard, []);
++  // The empty name given as no `=`: the same.
++  s.feed(`${osc('CopyToClipboard')}ok${osc('EndCopy')}`);
++  assert.deepEqual(s.env.clipboard, ['ok']);
++  s.close();
++});
++
++test('CopyToClipboard over 1 MiB is given up with a log line; the text is still shown and later output is not held', async () => {
++  const s = await start();
++  s.feed(osc('CopyToClipboard='));
++  const line = `${'x'.repeat(1023)}\r\n`;
++  for (let i = 0; i < 1100; i++) s.feed(line);
++  s.feed(`tail${osc('EndCopy')}`);
++  assert.deepEqual(s.env.clipboard, []);
++  assert.ok(s.env.logs.some((l) => l.includes('CopyToClipboard') && l.includes('1048576')));
++  assert.ok(s.engine().screenText().includes('tail'));
++  // A new copy works again.
++  s.feed(`${osc('CopyToClipboard=')}again${osc('EndCopy')}`);
++  assert.deepEqual(s.env.clipboard, ['again']);
++  s.close();
++});
++
++// ---- Notification -------------------------------------------------------------------------
++
++test('Notification goes through notify() under codeGty.notifications', async () => {
++  const s = await start({ 'codeGty.notifications': 'always' });
++  s.feed(osc(`Notification=title=${b64('Build')};subtitle=${b64('api')};message=${b64('done in 4s')};image=x`));
++  await tick();
++  assert.deepEqual(s.env.messages, ['Ghostty 1: Build - api: done in 4s']);
++  s.feed(osc('Notification=just a message'));  // plain text, not base64
++  await tick();
++  assert.equal(s.env.messages[1], 'Ghostty 1: just a message');
++  s.feed(osc('Notification='));
++  s.feed(osc('Notification=image=x'));
++  await tick();
++  assert.equal(s.env.messages.length, 2);
++  s.close();
++});
++
++test('Notification: not when notifications are off, or unfocused and the tab is in front', async () => {
++  const off = await start({ 'codeGty.notifications': 'off' });
++  off.feed(osc('Notification=message=hi'));
++  await tick();
++  assert.deepEqual(off.env.messages, []);
++  off.close();
++  const front = await start();
++  front.feed(osc('Notification=message=hi'));
++  await tick();
++  assert.deepEqual(front.env.messages, []);
++  front.view.active = false;
++  front.feed(osc('Notification=message=hi'));
++  await tick();
++  assert.equal(front.env.messages.length, 1);
++  front.close();
++});
++
++// ---- RequestAttention ---------------------------------------------------------------------
++
++test('RequestAttention=yes marks the tab, flags the window (critical), and a message; focus clears it', async () => {
++  const s = await start({}, { windowFocused: false });
++  s.feed(osc('RequestAttention=yes'));
++  await tick();
++  assert.ok(s.view.title.startsWith('● '), s.view.title);
++  assert.deepEqual(s.env.attention, ['critical']);
++  assert.equal(s.env.messages.length, 1);
++  assert.ok(s.env.messages[0].includes('needs your attention'));
++  // Repeating it does not stack messages.
++  s.feed(osc('RequestAttention=yes'));
++  await tick();
++  assert.equal(s.env.messages.length, 1);
++  // The page reports focus.
++  s.env.windowFocused = true;
++  s.view.send({ type: 'focusChanged', focused: true });
++  assert.ok(!s.view.title.startsWith('● '), s.view.title);
++  assert.equal(s.env.attention.at(-1), 'none');
++  s.close();
++});
++
++test('RequestAttention=once and fireworks are informational; the tab is cleared when it becomes active', async () => {
++  const s = await start({}, { windowFocused: true });
++  s.view.active = false;
++  s.feed(osc('RequestAttention=once'));
++  assert.deepEqual(s.env.attention, ['informational']);
++  assert.ok(s.view.title.startsWith('● '));
++  s.view.setState(true);
++  assert.ok(!s.view.title.startsWith('● '));
++  assert.equal(s.env.attention.at(-1), 'none');
++  s.view.active = false;
++  s.env.attention.length = 0;
++  s.feed(osc('RequestAttention=fireworks'));
++  assert.deepEqual(s.env.attention, ['informational']);
++  s.close();
++});
++
++test('RequestAttention=no clears the mark and the window request, even with no mark', async () => {
++  const s = await start({}, { windowFocused: false });
++  s.feed(osc('RequestAttention=yes'));
++  s.env.attention.length = 0;
++  s.feed(osc('RequestAttention=no'));
++  assert.ok(!s.view.title.startsWith('● '));
++  assert.deepEqual(s.env.attention, ['none']);
++  s.feed(osc('RequestAttention=no'));
++  assert.deepEqual(s.env.attention, ['none', 'none']);
++  s.close();
++});
++
++test('RequestAttention does nothing while the tab is in front of a focused window; unknown values change nothing', async () => {
++  const s = await start({}, { windowFocused: true });
++  s.feed(osc('RequestAttention=yes'));
++  s.feed(osc('RequestAttention=once'));
++  assert.deepEqual(s.env.attention, []);
++  assert.ok(!s.view.title.startsWith('● '));
++  s.env.windowFocused = false;
++  s.feed(osc('RequestAttention=bounce'));
++  s.feed(osc('RequestAttention'));
++  assert.deepEqual(s.env.attention, []);
++  s.close();
++});
++
++test('RequestAttention with notifications off marks the tab and flags the window but shows no message', async () => {
++  const s = await start({ 'codeGty.notifications': 'off' }, { windowFocused: false });
++  s.feed(osc('RequestAttention=yes'));
++  await tick();
++  assert.ok(s.view.title.startsWith('● '));
++  assert.deepEqual(s.env.attention, ['critical']);
++  assert.deepEqual(s.env.messages, []);
++  s.close();
++});
++
++test('the attention mark is not part of the name ReportVariable gives', async () => {
++  const s = await start({}, { windowFocused: false });
++  s.feed(`${ESC}]0;my tab${ST}`);
++  s.feed(osc('RequestAttention=yes'));
++  assert.equal(s.variable('name'), 'my tab');
++  assert.equal(s.view.title, '● my tab');
++  s.close();
++});
+diff --git a/extension/test/unit/nativeAttention.test.ts b/extension/test/unit/nativeAttention.test.ts
+new file mode 100644
+index 0000000..62bdd1d
+--- /dev/null
++++ b/extension/test/unit/nativeAttention.test.ts
+@@ -0,0 +1,53 @@
++// OSC 1337 RequestAttention in the native page (PLAN-osc1337-osc50-control
++// §5.4): the app asks Rust (ipc `attention`); browser mode blinks the page's
++// title until the window is focused. Run with fake `document` and `window`.
++
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++type Listener = () => void;
++const g = globalThis as unknown as Record<string, unknown>;
++const listeners = new Map<string, Set<Listener>>();
++const doc = { title: 'my tab', hasFocus: () => false };
++g.document = doc;
++g.window = {
++  addEventListener: (t: string, l: Listener) => void (listeners.get(t) ?? listeners.set(t, new Set()).get(t)!).add(l),
++  removeEventListener: (t: string, l: Listener) => void listeners.get(t)?.delete(l),
++};
++g.matchMedia = () => ({ matches: false });
++
++const boot = { os: 'linux', settings: {}, hostname: 'box.example' } as never;
++
++test('browser mode: the title blinks until the window gets focus, keeping title changes', async () => {
++  const { nativePlatform } = await import('../../native/platform');
++  const p = nativePlatform(boot);
++  try {
++    await body(p);
++  } finally {
++    p.requestAttention?.('none');
++  }
++});
++
++async function body(p: ReturnType<typeof import('../../native/platform').nativePlatform>): Promise<void> {
++  assert.equal(p.hostname?.(), 'box.example');
++  p.requestAttention?.('critical');
++  p.requestAttention?.('critical');
++  assert.equal(listeners.get('focus')?.size, 1);
++  const seen = new Set<string>();
++  for (let i = 0; i < 8 && seen.size < 2; i++) {
++    seen.add(doc.title);
++    await new Promise((r) => setTimeout(r, 450));
++  }
++  assert.deepEqual([...seen].sort(), ['my tab', '● my tab']);
++  // The page's title changes while it blinks: the new one is kept.
++  doc.title = 'renamed';
++  for (const l of [...(listeners.get('focus') ?? [])]) l();
++  assert.equal(doc.title, 'renamed');
++  assert.equal(listeners.get('focus')?.size, 0);
++  // 'none' stops it too.
++  p.requestAttention?.('informational');
++  assert.equal(listeners.get('focus')?.size, 1);
++  p.requestAttention?.('none');
++  assert.equal(listeners.get('focus')?.size, 0);
++  assert.ok(!doc.title.startsWith('● '));
++}
+diff --git a/extension/test/conformance/info.test.ts b/extension/test/conformance/info.test.ts
+new file mode 100644
+index 0000000..1180bdd
+--- /dev/null
++++ b/extension/test/conformance/info.test.ts
+@@ -0,0 +1,236 @@
++// The effect of the observed termseq tests of PLAN-osc1337-osc50-control
++// step 4 (§5.3, §5.4), on a real sidecar: a shell prints exactly what
++// termseq.py prints, and the session's state, replies, clipboard writes,
++// notifications, attention requests and events are checked. What a person
++// sees (the Dock, the desktop notification, the jump to the mark) is for a
++// person: the harness cannot judge observed tests.
++
++import assert from 'node:assert/strict';
++import { tmpdir } from 'node:os';
++import { test } from 'node:test';
++import type { HostEngine } from '../../src/engine/hostEngine';
++import type { HostToWebview } from '../../src/shared/messages';
++import { BIN, RealSession, startRealSession, until } from './realSession';
++
++const ESC = '\x1b';
++const ST = `${ESC}\\`;
++const skip = !BIN ? 'needs the sidecar' : false;
++
++const b64 = (s: string) => Buffer.from(s).toString('base64');
++/** printf-escaped text: ESC, BEL, `\`, `%`. */
++const pf = (s: string) => s.replaceAll('\\', '\\\\').replaceAll('%', '%%').replaceAll(ESC, '\\033').replaceAll('\x07', '\\007').replaceAll('\n', '\\n').replaceAll("'", `'\\''`);
++const o1337 = (body: string) => `${ESC}]1337;${body}${ST}`;
++
++async function run(parts: string[], extra: { settings?: Record<string, unknown>; windowFocused?: boolean; tabInFront?: boolean; hostname?: string } = {}): Promise<RealSession> {
++  // `done` last, so what came before has been processed when it is on the screen.
++  const script = `stty -echo; printf '${parts.map(pf).join('')}'; printf 'done\\n'; sleep 10`;
++  const s = await startRealSession({
++    command: '/bin/sh',
++    args: ['-c', script],
++    cwd: tmpdir(),
++    create: { name: 'tab' },
++    settings: { 'codeGty.fontFamily': 'Mono, monospace', 'codeGty.fontSize': 13, ...extra.settings },
++    windowFocused: extra.windowFocused,
++    hostname: extra.hostname ?? 'this-machine.example',
++    metrics: { cellWidth: 9, cellHeight: 18, dpr: 1 },
++  });
++  if (extra.tabInFront === false) s.view.active = false;
++  await until(() => /done/.test(s.session.screenText()), 15000, 'the output after the sequences');
++  await new Promise((r) => setTimeout(r, 50));
++  return s;
++}
++
++const engine = (s: RealSession) => (s.session as unknown as { engine: HostEngine }).engine;
++const replies = (s: RealSession) => s.inputs.filter((i) => i.startsWith(`${ESC}]1337;`));
++const variable = (name: string) => `${ESC}]1337;ReportVariable=${b64(name)}${ST}`;
++const reply = (value: string) => `${ESC}]1337;ReportVariable=${b64(value)}${ST}`;
++const outputs = (s: RealSession) => s.posts.filter((p): p is Extract<HostToWebview, { type: 'output' }> => p.type === 'output');
++const injected = (s: RealSession) => outputs(s).filter((p) => p.ack === false).map((p) => Buffer.from(p.data).toString('latin1')).join('').replaceAll('\x18', '');
++
++test('osc1337_setmark: the marked line is a stop for Scroll to Previous Command, in both engines', { skip }, async () => {
++  const filler = Array.from({ length: 60 }, (_, i) => `  filler line ${i + 1}\n`).join('');
++  const s = await run([`\n  >>> termseq mark is on this line <<<${o1337('SetMark')}\n`, filler]);
++  try {
++    // The page's engine is sent the same mark.
++    // In the middle of the line: to column 0 and back, so the line is not split.
++    assert.equal(injected(s), `\r${ESC}]133;A${ST}${ESC}[${"  >>> termseq mark is on this line <<<".length + 1}G`);
++    const e = engine(s);
++    const lines = e.text().split('\n');
++    const row = lines.findIndex((l) => l.includes('termseq mark is on this line'));
++    assert.ok(row > 0);
++    e.term.scrollViewport({ prompts: -1 });
++    assert.equal(e.term.scrollbar.offset, row);
++    // Not a program event: no shell-integration state changed.
++    assert.equal(s.session.lastExitCode, undefined);
++    assert.ok(!s.session.screenText().includes('1337'));
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('osc1337_currentdir: the tab cwd is the reported directory, then the real one again', { skip }, async () => {
++  const dir = '/usr/bin';
++  const s = await run([o1337(`CurrentDir=${dir}`), `\n  (reported cwd: ${dir})\n`]);
++  try {
++    assert.equal(s.session.cwd, dir);
++    const persisted = s.posts.filter((p) => p.type === 'persist').at(-1) as { state: { cwd?: string } };
++    assert.equal(persisted.state.cwd, dir);
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++  const back = await run([o1337('CurrentDir=/usr/bin'), o1337(`CurrentDir=${tmpdir()}`)]);
++  try {
++    assert.equal(back.session.cwd, tmpdir());
++  } finally {
++    back.dispose();
++  }
++});
++
++test('osc1337_remotehost: stored, read back, and file links stay closed unless it is this machine', { skip }, async () => {
++  const s = await run([o1337('RemoteHost=alice@far-away.example'), variable('hostname'), variable('username'), variable('session.hostname')]);
++  try {
++    assert.deepEqual(replies(s), [reply('far-away.example'), reply('alice'), reply('far-away.example')]);
++    s.view.send({ type: 'openLink', kind: 'file', text: '/etc/passwd' });
++    s.view.send({ type: 'openLink', kind: 'url', text: 'https://example.com/' });
++    await new Promise((r) => setTimeout(r, 50));
++    assert.deepEqual(s.links, [{ kind: 'url', text: 'https://example.com/' }]);
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++  const here = await run([o1337('RemoteHost=bob@this-machine')]);
++  try {
++    here.view.send({ type: 'openLink', kind: 'file', text: '/etc/hostname' });
++    await new Promise((r) => setTimeout(r, 50));
++    assert.deepEqual(here.links, [{ kind: 'file', text: '/etc/hostname' }]);
++  } finally {
++    here.dispose();
++  }
++});
++
++test('osc1337_shellintegration: accepted, no reply, no text, nothing else happens', { skip }, async () => {
++  const s = await run([o1337('ShellIntegrationVersion=9999;bash'), '\n  (sent)\n']);
++  try {
++    assert.deepEqual(replies(s), []);
++    assert.equal(s.session.screenText().trim(), '(sent)\ndone');
++    assert.deepEqual([s.clipboard, s.messages, s.attention, s.userVars], [[], [], [], []]);
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('osc1337_uservar: stored, read back as user.termseq, an event, then emptied', { skip }, async () => {
++  const s = await run([o1337(`SetUserVar=termseq=${b64('termseq-var')}`), variable('user.termseq'), o1337('SetUserVar=termseq='), variable('user.termseq')]);
++  try {
++    assert.deepEqual(replies(s), [reply('termseq-var'), reply('')]);
++    assert.deepEqual(s.userVars, [
++      { name: 'termseq', value: 'termseq-var' },
++      { name: 'termseq', value: '' },
++    ]);
++    assert.deepEqual(s.session.userVariables, { termseq: '' });
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('osc1337_notify: one notification with title and message under codeGty.notifications', { skip }, async () => {
++  const seq = o1337(`Notification=title=${b64('termseq')};message=${b64('OSC 1337 test')}`);
++  const s = await run([seq], { settings: { 'codeGty.notifications': 'always' } });
++  try {
++    assert.deepEqual(s.messages, ['tab: termseq: OSC 1337 test']);
++    assert.equal(s.session.screenText().trim(), 'done');
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++  const off = await run([seq], { settings: { 'codeGty.notifications': 'off' } });
++  try {
++    assert.deepEqual(off.messages, []);
++  } finally {
++    off.dispose();
++  }
++  // The default, unfocused: not shown while the tab is in front of a focused window, shown when it is not.
++  const front = await run([seq]);
++  try {
++    assert.deepEqual(front.messages, []);
++  } finally {
++    front.dispose();
++  }
++  const behind = await run([seq], { windowFocused: false });
++  try {
++    assert.deepEqual(behind.messages, ['tab: termseq: OSC 1337 test']);
++  } finally {
++    behind.dispose();
++  }
++});
++
++test('osc1337_attention: yes marks the tab and asks the window critically until no', { skip }, async () => {
++  const s = await run([o1337('RequestAttention=yes'), '\n  attention requested\n'], { windowFocused: false });
++  try {
++    assert.deepEqual(s.attention, ['critical']);
++    assert.ok(s.view.title.startsWith('\u25cf '), s.view.title);
++    assert.equal(s.messages.length, 1);
++    assert.deepEqual(s.errors, []);
++    // The program's cleanup.
++    s.session.onOutput(Buffer.from(o1337('RequestAttention=no')));
++    assert.deepEqual(s.attention, ['critical', 'none']);
++    assert.ok(!s.view.title.startsWith('\u25cf '), s.view.title);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('osc1337_attention_once and osc1337_fireworks: informational, cleared by focus', { skip }, async () => {
++  for (const value of ['once', 'fireworks']) {
++    const s = await run(['\n  ', o1337(`RequestAttention=${value}`)], { windowFocused: false, tabInFront: false });
++    try {
++      assert.deepEqual(s.attention, ['informational'], value);
++      assert.ok(s.view.title.startsWith('\u25cf '), value);
++      s.view.send({ type: 'focusChanged', focused: true });
++      assert.deepEqual(s.attention, ['informational', 'none'], value);
++      assert.ok(!s.view.title.startsWith('\u25cf '), value);
++      assert.deepEqual(s.errors, []);
++    } finally {
++      s.dispose();
++    }
++  }
++});
++
++test('osc1337_copy: the decoded text goes to the clipboard under the osc52 policy', { skip }, async () => {
++  const s = await run(['\n  ', o1337(`Copy=:${b64('termseq-copy')}`), "sent 'termseq-copy'\n"]);
++  try {
++    assert.deepEqual(s.clipboard, ['termseq-copy']);
++    assert.ok(s.session.screenText().includes("sent 'termseq-copy'"));
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++  const off = await run([o1337(`Copy=:${b64('termseq-copy')}`)], { settings: { 'codeGty.osc52': 'off' } });
++  try {
++    assert.deepEqual(off.clipboard, []);
++  } finally {
++    off.dispose();
++  }
++});
++
++test('osc1337_copyto: the text printed between the two is shown and copied', { skip }, async () => {
++  const s = await run(['\n', o1337('CopyToClipboard='), 'termseq-copyto\n', o1337('EndCopy')]);
++  try {
++    assert.deepEqual(s.clipboard, ['termseq-copyto\n']);
++    assert.ok(s.session.screenText().includes('termseq-copyto'));
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++  const off = await run([o1337('CopyToClipboard='), 'text\n', o1337('EndCopy')], { settings: { 'codeGty.osc52': 'off' } });
++  try {
++    assert.deepEqual(off.clipboard, []);
++    assert.ok(off.session.screenText().includes('text'));
++  } finally {
++    off.dispose();
++  }
++});
+diff --git a/extension/src/engine/iterm.ts b/extension/src/engine/iterm.ts
+new file mode 100644
+index 0000000..336333c
+--- /dev/null
++++ b/extension/src/engine/iterm.ts
+@@ -0,0 +1,351 @@
++// iTerm2 OSC 1337 commands other than images (PLAN-osc1337-osc50-control
++// §5, §10.2): recognising them in the stream, and the replies of §5.1.
++//
++// libghostty-vt consumes every `1337;…` body itself and drops it (only
++// CurrentDir and Copy have an effect there), so the host engine classifies
++// the body before libghostty-vt sees it. Images (File=, MultipartFile=,
++// FilePart=, FileEnd) stay with imageBridge.ts; CurrentDir and Copy, and
++// keys this file does not know, go to libghostty-vt as before. Free of
++// `vscode` imports.
++
++import { decodeBase64, encodeBase64 } from '../shared/base64';
++
++const ESC = 0x1b;
++const BEL = 0x07;
++const BACKSLASH = 0x5c;
++const CAN = 0x18;
++const SUB = 0x1a;
++
++export type Terminator = 'st' | 'bel';
++
++/** A complete, properly terminated OSC, classified. */
++export interface Classified<C> {
++  command: C;
++  terminator: Terminator;
++  /** Bytes from the start of the body to just past the terminator. */
++  length: number;
++}
++
++/**
++ * Where the OSC body that starts `data` (the bytes after `ESC ]`) ends:
++ * `contentEnd` before the terminator and `end` past it, 'aborted' when it
++ * is cancelled (CAN, SUB) or cut short by another ESC, or 'incomplete'.
++ */
++export function oscTerminator(data: Uint8Array, from = 0): { contentEnd: number; end: number; terminator: Terminator } | 'aborted' | 'incomplete' {
++  for (let i = from; i < data.length; i++) {
++    const b = data[i];
++    if (b === BEL) return { contentEnd: i, end: i + 1, terminator: 'bel' };
++    if (b === CAN || b === SUB) return 'aborted';
++    if (b === ESC) {
++      if (i + 1 >= data.length) return 'incomplete';
++      return data[i + 1] === BACKSLASH ? { contentEnd: i, end: i + 2, terminator: 'st' } : 'aborted';
++    }
++  }
++  return 'incomplete';
++}
++
++/** The ST or BEL that ends a reply, the same as the request's. */
++export function terminatorBytes(t: Terminator): string {
++  return t === 'bel' ? '\x07' : '\x1b\\';
++}
++
++// ---- classifying ---------------------------------------------------------------
++
++const PREFIX = '1337;';
++
++/** Commands the host engine answers itself (§5.1). */
++const REPLY_KEYS = ['ReportCellSize', 'Capabilities', 'ReportVariable'] as const;
++/** Accepted with no effect and no reply (§5.1). */
++const IGNORED_KEYS = ['UnicodeVersion', 'ShellIntegrationVersion'] as const;
++/**
++ * Commands for the session (`EngineHost.control`): §5.2–§5.6 and the
++ * `Gty.Ctl` channel (§7). They are consumed whether or not the session acts
++ * on them yet.
++ */
++export const ITERM_CONTROL_KEYS = [
++  'CursorShape',
++  'SetColors',
++  'HighlightCursorLine',
++  'ClearScrollback',
++  'SetProfile',
++  'RemoteHost',
++  'SetUserVar',
++  'SetMark',
++  'CopyToClipboard',
++  'EndCopy',
++  'Notification',
++  'RequestAttention',
++  'OpenURL',
++  'AddAnnotation',
++  'AddHiddenAnnotation',
++  'Gty.Ctl',
++] as const;
++
++export type ItermControlKey = (typeof ITERM_CONTROL_KEYS)[number];
++
++const KNOWN_KEYS: readonly string[] = [...REPLY_KEYS, ...IGNORED_KEYS, ...ITERM_CONTROL_KEYS];
++const LONGEST_KEY = Math.max(...KNOWN_KEYS.map((k) => k.length));
++
++/**
++ * The longest OSC 1337 command held back while waiting for its terminator.
++ * Longer ones go to libghostty-vt unread, which drops them (as before).
++ */
++export const MAX_ITERM_COMMAND = 1024 * 1024;
++
++/** Longest variable name ReportVariable looks up; longer ones get an empty value. */
++const MAX_VARIABLE_NAME = 256;
++
++export type ItermCommand =
++  | { kind: 'reportCellSize' }
++  | { kind: 'capabilities' }
++  /** The decoded variable name, as sent (with or without `session.`). */
++  | { kind: 'reportVariable'; name: string }
++  | { kind: 'ignored'; key: (typeof IGNORED_KEYS)[number]; value: string | undefined }
++  /** `value` is the text after the first `=`, undefined when there is none. */
++  | { kind: 'control'; key: ItermControlKey; value: string | undefined };
++
++const utf8 = new TextDecoder();
++
++/**
++ * For the bytes after `ESC ]`: an OSC 1337 command this file handles, once
++ * it is complete and properly terminated; 'other' for anything else (other
++ * OSCs, images, CurrentDir, Copy, keys it does not know, aborted or
++ * over-long commands); or 'incomplete' while more bytes could still make it
++ * one. Like classifyConEmu, a command is only acted on when it ends in ST or
++ * BEL.
++ */
++export function classifyIterm(data: Uint8Array): Classified<ItermCommand> | 'other' | 'incomplete' {
++  const n = Math.min(data.length, PREFIX.length);
++  for (let i = 0; i < n; i++) if (data[i] !== PREFIX.charCodeAt(i)) return 'other';
++  if (data.length < PREFIX.length) return 'incomplete';
++  // The key: up to '=' or the end of the body.
++  let key = '';
++  let keyDone = false;
++  for (let i = PREFIX.length; i < data.length && i <= PREFIX.length + LONGEST_KEY; i++) {
++    const b = data[i];
++    if (b === 0x3d || b === BEL || b === ESC || b === CAN || b === SUB) {
++      keyDone = true;
++      break;
++    }
++    key += String.fromCharCode(b);
++  }
++  if (!keyDone) {
++    if (key.length > LONGEST_KEY) return 'other';
++    return KNOWN_KEYS.some((k) => k.startsWith(key)) ? 'incomplete' : 'other';
++  }
++  if (!KNOWN_KEYS.includes(key)) return 'other';
++  const t = oscTerminator(data, PREFIX.length + key.length);
++  if (t === 'aborted') return 'other';
++  if (t === 'incomplete') return data.length > MAX_ITERM_COMMAND ? 'other' : 'incomplete';
++  if (t.end > MAX_ITERM_COMMAND) return 'other';
++  const hasValue = data[PREFIX.length + key.length] === 0x3d;
++  const value = hasValue ? utf8.decode(data.subarray(PREFIX.length + key.length + 1, t.contentEnd)) : undefined;
++  const done = (command: ItermCommand): Classified<ItermCommand> => ({ command, terminator: t.terminator, length: t.end });
++  switch (key) {
++    case 'ReportCellSize':
++      return done({ kind: 'reportCellSize' });
++    case 'Capabilities':
++      return done({ kind: 'capabilities' });
++    case 'ReportVariable':
++      return done({ kind: 'reportVariable', name: value ? utf8.decode(decodeBase64(value)) : '' });
++    case 'UnicodeVersion':
++    case 'ShellIntegrationVersion':
++      return done({ kind: 'ignored', key, value });
++    default:
++      return done({ kind: 'control', key: key as ItermControlKey, value });
++  }
++}
++
++// ---- replies (§5.1) ------------------------------------------------------------
++
++/** Cell size in device pixels, and the device pixel ratio. */
++export interface CellSize {
++  cellWidth: number;
++  cellHeight: number;
++  dpr: number;
++}
++
++/**
++ * `ReportCellSize=<h>;<w>;<scale>`: the cell in CSS pixels (points) and the
++ * device pixel ratio, formatted as iTerm2 does (`17.50;8.00;2.0`).
++ */
++export function cellSizeReply(m: CellSize): string {
++  const dpr = Number.isFinite(m.dpr) && m.dpr > 0 ? m.dpr : 1;
++  const scale = Number.isInteger(dpr * 10) ? dpr.toFixed(1) : String(Math.round(dpr * 100) / 100);
++  return `1337;ReportCellSize=${(m.cellHeight / dpr).toFixed(2)};${(m.cellWidth / dpr).toFixed(2)};${scale}`;
++}
++
++/** What a tab has on, for Capabilities and TERM_FEATURES. */
++export interface FeatureFlags {
++  /** OSC 52 writes allowed (`codeGty.osc52` not off). */
++  clipboard: boolean;
++  /** `codeGty.notifications` not off. */
++  notifications: boolean;
++  /** Images on (sixel is translated to Kitty graphics). */
++  images: boolean;
++  /** `codeGty.progress` on. */
++  progress: boolean;
++}
++
++/**
++ * The iTerm2 feature string (https://iterm2.com/feature-reporting/), in the
++ * spec's order. Always: 24-bit colour with both the `;` and `:` forms (T3),
++ * DECSLRM, mouse, DECSCUSR 1–6 and 0 (Sc7), basic Unicode, bracketed paste,
++ * focus reporting, strikethrough, overline, synchronized output, hyperlinks.
++ */
++export function featureString(f: FeatureFlags): string {
++  return ['T3', f.clipboard ? 'Cw' : '', 'Lr', 'M', 'Sc7', 'U', 'B', 'F', 'Gs', 'Go', 'Sy', 'H', f.notifications ? 'No' : '', f.images ? 'Sx' : '', f.progress ? 'P' : ''].join('');
++}
++
++/** The flags from settings, for new shells (TERM_FEATURES) and the session. */
++export function featureFlags(setting: <T>(key: string, fallback: T) => T): FeatureFlags {
++  return {
++    clipboard: setting<string>('osc52', 'write') !== 'off',
++    notifications: setting<string>('notifications', 'unfocused') !== 'off',
++    images: setting<boolean>('images', true) !== false,
++    progress: setting<boolean>('progress', true) !== false,
++  };
++}
++
++export function capabilitiesReply(f: FeatureFlags): string {
++  return `1337;Capabilities=${featureString(f)}`;
++}
++
++/** iTerm2's names come with `session.`; both forms are accepted. */
++export function variableName(name: string): string {
++  return name.startsWith('session.') ? name.slice('session.'.length) : name;
++}
++
++export function variableReply(value: string): string {
++  return `1337;ReportVariable=${encodeBase64(new TextEncoder().encode(value))}`;
++}
++
++/** Whether a variable name may be looked up at all. */
++export function validVariableName(name: string): boolean {
++  return name.length > 0 && name.length <= MAX_VARIABLE_NAME && !/[\u0000-\u001f\u007f]/.test(name);
++}
++
++// ---- session information, notifications, attention (§5.3, §5.4) -----------------
++
++/** At most this many user variables per session, and this many bytes (decoded) in each value. */
++export const MAX_USER_VARS = 64;
++export const MAX_USER_VAR_BYTES = 4096;
++const MAX_USER_VAR_NAME = 128;
++
++export interface RemoteHost {
++  user: string;
++  host: string;
++}
++
++/**
++ * `RemoteHost=<user>@<host>` (iTerm2's form; a bare `<host>` is accepted).
++ * 'clear' for an empty value; undefined when it is not a user and a host
++ * (control characters, spaces, `/`, or over-long names).
++ */
++export function parseRemoteHost(value: string | undefined): RemoteHost | 'clear' | undefined {
++  if (value === undefined || value === '') return 'clear';
++  const at = value.lastIndexOf('@');
++  const user = at < 0 ? '' : value.slice(0, at);
++  const host = at < 0 ? value : value.slice(at + 1);
++  if (!/^[A-Za-z0-9._:%[\]-]{1,255}$/.test(host)) return undefined;
++  if (user.length > 128 || /[\u0000- \u007f-\u009f/\\]/.test(user)) return undefined;
++  return { user, host };
++}
++
++/**
++ * Whether `host` (from RemoteHost) names the machine the shell runs on:
++ * its hostname (the short name or the full one, in any case), `localhost` or
++ * a loopback address. Without a known local hostname nothing matches, so
++ * file links stay closed (the safer way, §9).
++ */
++export function isLocalHost(host: string, localHostname: string | undefined): boolean {
++  const h = host.toLowerCase();
++  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
++  if (!localHostname) return false;
++  const l = localHostname.toLowerCase();
++  const short = (s: string) => (s.includes(':') ? s : s.split('.')[0]);
++  return h === l || short(h) === short(l);
++}
++
++export type UserVar = { kind: 'set'; name: string; value: string } | { kind: 'tooLarge'; name: string; bytes: number } | { kind: 'invalid' };
++
++/** `SetUserVar=<name>=<base64>` (WezTerm's form). The value is decoded as UTF-8. */
++export function parseUserVar(value: string | undefined): UserVar {
++  if (!value) return { kind: 'invalid' };
++  const eq = value.indexOf('=');
++  if (eq < 1) return { kind: 'invalid' };
++  const name = value.slice(0, eq);
++  if (name.length > MAX_USER_VAR_NAME || /[\u0000-\u001f\u007f]/.test(name)) return { kind: 'invalid' };
++  const b64 = value.slice(eq + 1);
++  // Base64 grows the data by a third: refuse before decoding what could never fit.
++  if (b64.length > Math.ceil((MAX_USER_VAR_BYTES * 4) / 3) + 8) return { kind: 'tooLarge', name, bytes: Math.floor((b64.length * 3) / 4) };
++  const bytes = decodeBase64(b64);
++  if (bytes.length > MAX_USER_VAR_BYTES) return { kind: 'tooLarge', name, bytes: bytes.length };
++  return { kind: 'set', name, value: utf8.decode(bytes) };
++}
++
++export interface NotificationRequest {
++  title: string;
++  subtitle: string;
++  message: string;
++}
++
++const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
++
++/**
++ * A Notification value: base64 of UTF-8 text (iTerm2's form, which termseq
++ * sends). Text that is not base64 of valid UTF-8 without control characters
++ * is taken as it is, so a plain `message=hello` still reads.
++ */
++function notificationText(v: string): string {
++  if (v && v.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(v)) {
++    try {
++      const t = strictUtf8.decode(decodeBase64(v));
++      if (!/[\u0000-\u0008\u000b-\u001f\u007f]/.test(t)) return t;
++    } catch {
++      // not text: it was not base64
++    }
++  }
++  return v;
++}
++
++/**
++ * `Notification=title=<b64>;subtitle=<b64>;message=<b64>`. Keys may come in
++ * any order. `image` is ignored. A body with no key at all is the message.
++ */
++export function parseNotification(value: string | undefined): NotificationRequest | undefined {
++  if (!value) return undefined;
++  const out: NotificationRequest = { title: '', subtitle: '', message: '' };
++  const re = /(?:^|;)(title|subtitle|message|image)=/g;
++  const marks: { key: string; start: number; end: number }[] = [];
++  for (let m = re.exec(value); m; m = re.exec(value)) marks.push({ key: m[1], start: m.index, end: m.index + m[0].length });
++  if (!marks.length) {
++    out.message = notificationText(value);
++  } else {
++    marks.forEach((m, i) => {
++      const text = value.slice(m.end, i + 1 < marks.length ? marks[i + 1].start : value.length);
++      if (m.key !== 'image') out[m.key as 'title' | 'subtitle' | 'message'] = notificationText(text);
++    });
++  }
++  return out.title || out.subtitle || out.message ? out : undefined;
++}
++
++export type AttentionRequest = 'yes' | 'once' | 'fireworks' | 'no';
++
++/** `RequestAttention=yes|once|fireworks|no` (iTerm2 also takes `true`/`false`). */
++export function parseAttention(value: string | undefined): AttentionRequest | undefined {
++  switch ((value ?? '').toLowerCase()) {
++    case 'yes':
++    case 'true':
++      return 'yes';
++    case 'once':
++      return 'once';
++    case 'fireworks':
++      return 'fireworks';
++    case 'no':
++    case 'false':
++      return 'no';
++    default:
++      return undefined;
++  }
++}
+diff --git a/extension/src/engine/hostEngine.ts b/extension/src/engine/hostEngine.ts
+index ffac25e..10605f1 100644
+--- a/extension/src/engine/hostEngine.ts
++++ b/extension/src/engine/hostEngine.ts
+@@ -20,6 +20,8 @@ import { restoreSnapshot } from '../../vt/snapshot';
+ import type { DecodedImage, DecodeRequest } from '../core/sidecarClient';
+ import { KittyNotification, KittyNotifications, KittyOutcome } from './kittyNotify';
+ import { classifyDcs, classifyImageOsc, itermPlacement, kittyCommands, parseItermArgs } from './imageBridge';
++import { capabilitiesReply, cellSizeReply, classifyIterm, Classified, ItermCommand, ItermControlKey, Terminator, terminatorBytes, validVariableName, variableName, variableReply } from './iterm';
++import { classifyOsc50, fontReply, Osc50Command } from './osc50';
+ import { format, selectOutput } from '../../vt/selection';
+ import {
+   ClipboardReadReply,
+@@ -36,6 +38,8 @@ import {
+ import { decodeBase64 } from '../shared/base64';
+ 
+ const OSC_START = 1 << 5;
++/** The most text CopyToClipboard collects. */
++const MAX_COPY_BYTES = 1024 * 1024;
+ const DCS_START = 1 << 3;
+ const CAN = 0x18;
+ const SUB = 0x1a;
+@@ -51,10 +55,22 @@ const BACKSLASH = 0x5c;
+ const MAX_HELD_OSC = 1024 * 1024;
+ 
+ export interface CellMetrics {
++  /** Device pixels. */
+   cellWidth: number;
+   cellHeight: number;
++  /** The page's devicePixelRatio (1 when unknown): ReportCellSize reports CSS pixels and this scale. */
++  dpr?: number;
+ }
+ 
++/**
++ * An OSC 1337 or OSC 50 command for the session (PLAN-osc1337-osc50-control
++ * §10.3). The engine has consumed the sequence: neither engine sees it, and
++ * it is not reported as unknown.
++ */
++export type ControlCommand =
++  | { kind: 'osc1337'; key: ItermControlKey; value: string | undefined; terminator: Terminator }
++  | { kind: 'osc50'; command: Exclude<Osc50Command, { kind: 'query' }>; terminator: Terminator };
++
+ /** What the engine reports to its session. */
+ export interface EngineHost {
+   /** Replies and paste data for the program, in order. */
+@@ -93,6 +109,19 @@ export interface EngineHost {
+   decodeImage?(req: DecodeRequest): Promise<DecodedImage | undefined>;
+   /** Bytes from the PTY the engine consumed without forwarding (image data): acknowledge them. */
+   dropped?(bytes: number): void;
++  /**
++   * OSC 1337 / OSC 50 commands other than the queries the engine answers
++   * itself. Synchronous or not: the stream does not wait for it.
++   */
++  control?(cmd: ControlCommand): void | Promise<void>;
++  /** OSC 1337 ReportVariable: the value of a variable (named without `session.`); undefined is empty. */
++  variable?(name: string): string | undefined;
++  /** For OSC 1337 Capabilities: whether notifications and progress are shown (off when absent). */
++  features?(): { notifications: boolean; progress: boolean };
++  /** OSC 50 `?`: the tab's effective font. Without it the query gets no reply. */
++  font?(): { family: string; size: number };
++  /** A line for the log (a collected copy that was too big, say). */
++  log?(message: string): void;
+ }
+ 
+ export interface EngineOptions {
+@@ -133,8 +162,10 @@ export class HostEngine {
+   private imagesOn = true;
+   /** The next pending bytes are an OSC body that has not been classified yet. */
+   private atOsc = false;
++  /** CopyToClipboard…EndCopy (iTerm2 1337): the output bytes since CopyToClipboard. Undefined when not collecting. */
++  private copy: { chunks: Uint8Array[]; size: number } | undefined;
+   private prefetched: string | undefined | null = null;
+-  private metrics: CellMetrics = { cellWidth: 9, cellHeight: 18 };
++  private metrics: CellMetrics = { cellWidth: 9, cellHeight: 18, dpr: 1 };
+   private clipboardPolicy: EngineOptions['clipboard'];
+   private disposed = false;
+   private compressTimer: ReturnType<typeof setTimeout> | undefined;
+@@ -310,8 +341,23 @@ export class HostEngine {
+           const decision = image === 'image' || sizing === 'textSizing' ? 'collect' : classifyOsc(data);
+           const conEmu = classifyConEmu(data);
+           const kitty = classifyKittyNotification(data);
+-          if ((decision === 'incomplete' || image === 'incomplete' || sizing === 'incomplete' || conEmu === 'incomplete' || kitty === 'incomplete') && this.pendingBytes < MAX_HELD_OSC) return; // wait for more output
++          // OSC 1337 (not images) and OSC 50: libghostty-vt would drop the
++          // first and report the second as unknown, so they are read here.
++          const iterm = image === 'image' ? 'other' : classifyIterm(data);
++          const osc50 = classifyOsc50(data);
++          const waiting = [decision, image, sizing, conEmu, kitty, iterm, osc50].includes('incomplete');
++          if (waiting && this.pendingBytes < MAX_HELD_OSC) return; // wait for more output
+           this.atOsc = false;
++          if (typeof iterm === 'object') {
++            this.consumeOsc(iterm.length);
++            this.onIterm(iterm);
++            continue;
++          }
++          if (typeof osc50 === 'object') {
++            this.consumeOsc(osc50.length);
++            this.onOsc50(osc50);
++            continue;
++          }
+           if (typeof conEmu === 'object') this.onConEmu(conEmu);
+           if (typeof kitty === 'object') this.notifications.handle(kitty.body, kitty.terminator);
+           if (decision === 'collect') {
+@@ -338,7 +384,10 @@ export class HostEngine {
+         }
+         const data = this.joined();
+         const stop = this.term.writeUntil(data, OSC_START | DCS_START);
+-        this.host.forward(this.take(stop ? stop.consumed : data.length), true);
++        const n = stop ? stop.consumed : data.length;
++        // The two bytes of the OSC or DCS introducer are not text.
++        if (this.copy) this.collectCopy(data.subarray(0, stop ? Math.max(0, n - 2) : n));
++        this.host.forward(this.take(n), true);
+         if (stop) {
+           if (stop.kind === 'osc') this.atOsc = true;
+           else if (stop.kind === 'dcs') this.atDcs = true;
+@@ -353,6 +402,124 @@ export class HostEngine {
+     this.flushInjected();
+   }
+ 
++  // ---- OSC 1337 and OSC 50 (PLAN-osc1337-osc50-control §5.1, §5.7) -----------
++
++  /**
++   * Consumes a complete OSC whose introducer both engines have just seen:
++   * CAN cancels it in both (as for images), and its bytes are acknowledged
++   * without being forwarded.
++   */
++  private consumeOsc(length: number): void {
++    const cancel = Uint8Array.of(CAN);
++    this.term.write(cancel);
++    this.host.forward(cancel, false);
++    this.take(length);
++    this.host.dropped?.(length);
++  }
++
++  /** Writes a reply to the PTY now, so it comes before any later reply, ending as the request did. */
++  private reply(body: string, terminator: Terminator): void {
++    this.host.writePty(new TextEncoder().encode(`\x1b]${body}${terminatorBytes(terminator)}`));
++  }
++
++  private onIterm(c: Classified<ItermCommand>): void {
++    const cmd = c.command;
++    switch (cmd.kind) {
++      case 'reportCellSize':
++        this.reply(cellSizeReply({ cellWidth: this.metrics.cellWidth, cellHeight: this.metrics.cellHeight, dpr: this.metrics.dpr ?? 1 }), c.terminator);
++        break;
++      case 'capabilities': {
++        const f = this.host.features?.();
++        this.reply(
++          capabilitiesReply({ clipboard: this.clipboardPolicy !== 'off', images: this.imageBridgeOn, notifications: f?.notifications ?? false, progress: f?.progress ?? false }),
++          c.terminator,
++        );
++        break;
++      }
++      case 'reportVariable':
++        this.reply(variableReply(this.variable(cmd.name)), c.terminator);
++        break;
++      case 'ignored':
++        // UnicodeVersion: one width table. ShellIntegrationVersion: nothing to do.
++        break;
++      case 'control':
++        // CopyToClipboard…EndCopy is collected here, where the output passes (D10).
++        if (cmd.key === 'CopyToClipboard') this.startCopy(cmd.value);
++        else if (cmd.key === 'EndCopy') this.endCopy();
++        else this.control({ kind: 'osc1337', key: cmd.key, value: cmd.value, terminator: c.terminator });
++        break;
++    }
++  }
++
++  // ---- CopyToClipboard ... EndCopy (§5.4) ---------------------------------------
++
++  /** `CopyToClipboard=` with no name starts collecting; a name (`rule`, `find`, …) is not ours: ignored. */
++  private startCopy(name: string | undefined): void {
++    this.copy = undefined;
++    if (name) return;
++    this.copy = { chunks: [], size: 0 };
++  }
++
++  private collectCopy(bytes: Uint8Array): void {
++    const c = this.copy;
++    if (!c || !bytes.length) return;
++    c.size += bytes.length;
++    if (c.size > MAX_COPY_BYTES) {
++      // The text is still shown; only the copy is given up, so a missing EndCopy costs nothing.
++      this.copy = undefined;
++      this.host.log?.(`CopyToClipboard: more than ${MAX_COPY_BYTES} bytes before EndCopy; nothing copied`);
++      return;
++    }
++    c.chunks.push(bytes.slice());
++  }
++
++  /** Writes the collected text under the OSC 52 policy. */
++  private endCopy(): void {
++    const c = this.copy;
++    this.copy = undefined;
++    if (!c || this.clipboardPolicy === 'off') return;
++    const all = new Uint8Array(c.size);
++    let off = 0;
++    for (const ch of c.chunks) {
++      all.set(ch, off);
++      off += ch.length;
++    }
++    const text = printedText(utf8.decode(all));
++    if (text) this.host.clipboardWrite?.(text);
++  }
++
++  private variable(raw: string): string {
++    if (!validVariableName(raw)) return '';
++    const name = variableName(raw);
++    if (name === 'columns') return String(this.term.cols);
++    if (name === 'rows') return String(this.term.rows);
++    try {
++      return this.host.variable?.(name) ?? '';
++    } catch (e) {
++      this.host.error?.(e);
++      return '';
++    }
++  }
++
++  private onOsc50(c: Classified<Osc50Command>): void {
++    const cmd = c.command;
++    if (cmd.kind === 'query') {
++      const font = this.host.font?.();
++      if (font) this.reply(fontReply(font), c.terminator);
++      return;
++    }
++    this.control({ kind: 'osc50', command: cmd, terminator: c.terminator });
++  }
++
++  private control(cmd: ControlCommand): void {
++    try {
++      const r = this.host.control?.(cmd);
++      if (r) r.catch((e) => this.host.error?.(e));
++    } catch (e) {
++      this.host.error?.(e);
++    }
++  }
++
+   private get imageBridgeOn(): boolean {
+     return this.imagesOn && !!this.host.decodeImage && this.vt.features.kittyGraphics;
+   }
+@@ -548,6 +715,20 @@ export class HostEngine {
+     this.flushInjected();
+   }
+ 
++  /**
++   * Writes bytes of our own at this very point of the stream: for the
++   * translations of OSC 1337 and OSC 50 (D5), called from `EngineHost.control`,
++   * where the original sequence has just been consumed, so the engines are at
++   * ground and later output still follows. Elsewhere it queues like `inject`.
++   */
++  injectNow(data: Uint8Array | string): void {
++    if (this.disposed) return;
++    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
++    if (this.injected.length || !this.term.atGround) return this.inject(bytes);
++    this.term.write(bytes);
++    this.host.forward(bytes, false);
++  }
++
+   private flushInjected(): void {
+     if (this.state !== 'idle' || this.atOsc || this.atDcs || this.collecting || this.pendingBytes || !this.injected.length) return;
+     if (!this.term.atGround) return;
+@@ -693,6 +874,20 @@ export class HostEngine {
+   }
+ }
+ 
++/**
++ * The text a program printed, from the raw bytes between CopyToClipboard and
++ * EndCopy: escape sequences and control characters are dropped, line ends
++ * become `\n`.
++ */
++export function printedText(raw: string): string {
++  return raw
++    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
++    .replace(/\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
++    .replace(/\x1b[ -/]*[0-~]/g, '')
++    .replace(/\r\n/g, '\n')
++    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
++}
++
+ /** Index just past the OSC terminator in `data` (which starts after `ESC ]`), or 0. */
+ export function oscEnd(data: Uint8Array): number {
+   for (let i = 0; i < data.length; i++) {
+diff --git a/extension/src/core/session.ts b/extension/src/core/session.ts
+index 689e279..7e7ac78 100644
+--- a/extension/src/core/session.ts
++++ b/extension/src/core/session.ts
+@@ -16,16 +16,47 @@
+ import { Vt } from '../../vt/core';
+ import { loadVtSync } from '../../vt/loader';
+ import type { ProgramStatusReport, ProgressState, SemanticPromptEvent, UnknownSequence } from '../../vt/terminal';
++import { RenderState } from '../../vt/render';
+ import { Modes } from '../../vt/terminal';
+-import { EngineOptions, HostEngine } from '../engine/hostEngine';
++import { CellMetrics, ControlCommand, EngineOptions, HostEngine } from '../engine/hostEngine';
++import { AttentionRequest, featureFlags, isLocalHost, MAX_USER_VAR_BYTES, MAX_USER_VARS, parseAttention, parseNotification, parseRemoteHost, parseUserVar, RemoteHost } from '../engine/iterm';
++import type { Osc50Command } from '../engine/osc50';
++import {
++  CLEAR_SCROLLBACK,
++  ColorValue,
++  CursorShape,
++  decscusr,
++  dynamicColor,
++  hexColor,
++  paletteColor,
++  parseColorValue,
++  parseCursorShape,
++  parseSetColors,
++  resolveColor,
++  RESET_CURSOR_COLOR,
++} from '../engine/translate';
+ import type { KittyNotification, KittyOutcome } from '../engine/kittyNotify';
+ import { parseFileUri } from '../fileUri';
+ import { ExitMsg, ProcessInfoMsg } from '../protocol';
+ import { isMultiline } from '../shared/paste';
+-import { HostToWebview, parseWebviewMessage, PersistedState, WebviewToHost } from '../shared/messages';
++import { HostToWebview, parseWebviewMessage, PersistedState, WebviewConfig, WebviewToHost } from '../shared/messages';
+ import { BUNDLED_FAMILIES } from './config';
++import {
++  ActiveProfile,
++  overridesAfterProfileSwitch,
++  ProfileResult,
++  profileValues,
++  resolveProfileSpec,
++  restoreProfile,
++  Result,
++  setOverride,
++  Settings,
++  unsetOverride,
++  LIMITS,
++  profileValues as presetValues,
++} from './control';
+ import type { Disposable, LaunchPlan, Logger, MessageItem, Platform, TerminalView } from './platform';
+-import type { SessionListener, SidecarClient } from './sidecarClient';
++import type { SessionInfo, SessionListener, SidecarClient } from './sidecarClient';
+ 
+ /** Font settings already warned about, so every tab does not warn again. */
+ const warnedFonts = new Set<string>();
+@@ -42,6 +73,8 @@ export interface SessionHost {
+   onSessionClosed(s: TerminalSession): void;
+   onSequence(s: TerminalSession, seq: UnknownSequence): void;
+   onStatusChanged(s: TerminalSession): void;
++  /** OSC 1337 SetUserVar: a tab's variable was set (for other extensions). */
++  onUserVar?(s: TerminalSession, name: string, value: string): void;
+   reopen(s: TerminalSession): void;
+   /** VS Code is closing or reloading the window: sessions must be left running. */
+   readonly shuttingDown: boolean;
+@@ -59,6 +92,10 @@ export interface CreateOptions {
+ 
+ const encoder = new TextEncoder();
+ 
++function sameProfile(a: ActiveProfile | undefined, b: ActiveProfile | undefined): boolean {
++  return a === b || (!!a && !!b && a.spec === b.spec && JSON.stringify(a.values) === JSON.stringify(b.values));
++}
++
+ /** Strips characters that can disguise text shown outside the terminal. */
+ function sanitize(s: string, max = 200): string {
+   return s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, max);
+@@ -97,6 +134,20 @@ export class TerminalSession implements SessionListener {
+   private sawPrompt = false;
+   cwd: string | undefined;
+   renamed: string | undefined;
++  /** This tab's own setting changes, by full key (PLAN-osc1337-osc50-control §4.1). */
++  private overrides: Settings = {};
++  /** This tab's settings profile. */
++  private profile: ActiveProfile | undefined;
++  /** OSC 1337 SetUserVar: this tab's variables (at most MAX_USER_VARS, each up to MAX_USER_VAR_BYTES). */
++  private userVars = new Map<string, string>();
++  /** OSC 1337 RemoteHost: where the shell says it runs, when it is not this machine file links are not opened here. */
++  private remoteHost: RemoteHost | undefined;
++  /** OSC 1337 RequestAttention: the tab is marked until it is focused. */
++  private attention = false;
++  /** The semantic-prompt effects of bytes the host injected itself (SetMark) are not the program's. */
++  private muteSemantic = false;
++  /** The profile the tab started with (`codeGty.settingsProfile` then): RIS goes back to it. */
++  private startProfile: ActiveProfile | undefined;
+ 
+   protected readonly platform: Platform;
+   view!: TerminalView;
+@@ -123,6 +174,7 @@ export class TerminalSession implements SessionListener {
+     this.detachWebview();
+     this.view = view;
+     this.webviewReady = false;
++    if (this.tabColor !== undefined) this.platform.setTabColor(view, this.tabColor);
+     this.updateTitle();
+     this.disposables.push(
+       view.onMessage((m) => void this.onMessage(m)),
+@@ -131,6 +183,7 @@ export class TerminalSession implements SessionListener {
+           this.host.onSessionFocused(this);
+           this.post({ type: 'focus' });
+           this.clearSeenStatus();
++          this.clearAttention();
+         }
+         // Without retainContextWhenHidden a hidden webview is destroyed; its
+         // replacement will say 'ready' and get a snapshot.
+@@ -147,8 +200,13 @@ export class TerminalSession implements SessionListener {
+     return this.platform.setting(key, fallback);
+   }
+ 
++  /** The tab title without the progress badge. */
++  private get baseTitle(): string {
++    return this.renamed || this.tabTitle || this.sequenceTitle || (this.busy && this.processName) || `Ghostty ${this.number}`;
++  }
++
+   get title(): string {
+-    const base = this.renamed || this.tabTitle || this.sequenceTitle || (this.busy && this.processName) || `Ghostty ${this.number}`;
++    const base = (this.attention ? '\u25cf ' : '') + this.baseTitle;
+     const p = this.progress;
+     if (!p || p.state === 'remove') return base;
+     const badge = p.state === 'error' ? '✕' : p.state === 'pause' ? '⏸' : p.percent >= 0 ? `${p.percent}%` : '…';
+@@ -184,12 +242,18 @@ export class TerminalSession implements SessionListener {
+     this.view.post(msg);
+   }
+ 
++  /** The page config for this tab: settings, then its profile, then its overrides. */
++  config(): WebviewConfig {
++    return this.platform.webviewConfig({ overrides: this.overrides, profile: this.profile?.values });
++  }
++
+   pushConfig(): void {
+-    this.post({ type: 'config', config: this.platform.webviewConfig() });
++    const config = this.config();
++    this.post({ type: 'config', config });
+     const e = this.engine;
+     if (!e) return;
+     e.setClipboardPolicy(this.clipboardPolicy());
+-    e.setScrollback(this.platform.webviewConfig().scrollback);
++    e.setScrollback(config.scrollback);
+     e.setImages(this.setting<boolean>('images', true));
+     e.setReplyStrings(this.xtversion(), this.setting<string>('answerback', ''));
+   }
+@@ -237,7 +301,7 @@ export class TerminalSession implements SessionListener {
+       case 'ready': {
+         const recreated = this.spawned;
+         this.webviewReady = true;
+-        this.post({ type: 'init', config: this.platform.webviewConfig(), restored: this.restored && !recreated });
++        this.post({ type: 'init', config: this.config(), restored: this.restored && !recreated });
+         this.persist();
+         // A webview recreated for a running session starts from a snapshot.
+         if (this.engine) this.attachWebview();
+@@ -245,8 +309,8 @@ export class TerminalSession implements SessionListener {
+         break;
+       }
+       case 'resize':
+-        this.engine?.setMetrics({ cellWidth: msg.cellWidth, cellHeight: msg.cellHeight });
+-        this.metrics = { cellWidth: msg.cellWidth, cellHeight: msg.cellHeight };
++        this.metrics = { cellWidth: msg.cellWidth, cellHeight: msg.cellHeight, dpr: msg.dpr ?? 1 };
++        this.engine?.setMetrics(this.metrics);
+         await this.onResize(msg.cols, msg.rows);
+         break;
+       case 'input':
+@@ -270,6 +334,11 @@ export class TerminalSession implements SessionListener {
+         await this.paste(msg.text ?? (await this.platform.clipboard.readText()));
+         break;
+       case 'openLink':
++        if (msg.kind === 'file' && this.remoteHost && !isLocalHost(this.remoteHost.host, this.platform.hostname?.())) {
++          // The path names a file on the machine the shell says it is on (RemoteHost).
++          this.host.log.info(`Session ${this.number}: not opening ${JSON.stringify(msg.text)} here: the shell is on ${this.remoteHost.host}`);
++          break;
++        }
+         await this.platform.openLink(msg.kind, msg.text, this.cwd);
+         break;
+       case 'bell':
+@@ -278,6 +347,7 @@ export class TerminalSession implements SessionListener {
+         if (msg.focused) {
+           this.host.onSessionFocused(this);
+           this.clearSeenStatus();
++          this.clearAttention();
+         }
+         break;
+       case 'theme':
+@@ -313,7 +383,7 @@ export class TerminalSession implements SessionListener {
+     );
+   }
+ 
+-  private metrics = { cellWidth: 9, cellHeight: 18 };
++  private metrics: CellMetrics = { cellWidth: 9, cellHeight: 18, dpr: 1 };
+ 
+   /** The text area in pixels, as programs read it from the PTY (TIOCGWINSZ). */
+   private pixels(cols = this.cols, rows = this.rows): { width: number; height: number } {
+@@ -382,6 +452,9 @@ export class TerminalSession implements SessionListener {
+     }
+     this.sidecarClient = client;
+     this.sessionId = id;
++    // The tab's settings layers come back first: they set the engine's scrollback.
++    const hadSettings = this.restoreSettings(got.meta);
++    this.restoreSession1337(got.meta);
+     try {
+       this.engine = this.createEngine(got.cols, got.rows, got.exact ? got.data : undefined);
+     } catch (e) {
+@@ -403,6 +476,7 @@ export class TerminalSession implements SessionListener {
+     this.resolvePid();
+     this.host.log.info(`Session ${id}: reattached (${got.exact ? 'exact snapshot' : 'recent output only'}${got.exited ? ', exited' : ''})`);
+     this.updateTitle();
++    if (hadSettings) this.pushConfig();
+     if (this.webviewReady) this.attachWebview();
+     this.persist();
+     // Fit the session to this window.
+@@ -448,7 +522,18 @@ export class TerminalSession implements SessionListener {
+       return;
+     }
+     try {
+-      const meta = { title: this.title, cwd: this.cwd, name: this.renamed, scrollback: this.platform.webviewConfig().scrollback, workspace: this.platform.workspaceName };
++      const meta = {
++        title: this.title,
++        cwd: this.cwd,
++        name: this.renamed,
++        scrollback: this.config().scrollback,
++        workspace: this.platform.workspaceName,
++        overrides: Object.keys(this.overrides).length ? this.overrides : undefined,
++        remoteHost: this.remoteHost,
++        userVars: this.userVars.size ? Object.fromEntries(this.userVars) : undefined,
++        profile: this.profile,
++        startProfile: this.startProfile,
++      };
+       this.sidecarClient.checkpoint(this.sessionId, this.consumed, meta, e.snapshot());
+       this.lastCheckpoint = Date.now();
+     } catch (err) {
+@@ -478,7 +563,7 @@ export class TerminalSession implements SessionListener {
+   }
+ 
+   private createEngine(cols: number, rows: number, restore?: Uint8Array): HostEngine {
+-    const cfg = this.platform.webviewConfig();
++    const cfg = this.config();
+     this.vt = loadVtSync(this.host.vtModule(), { log: (l) => this.host.log.info(`[vt ${this.number}] ${l}`) });
+     const opts: EngineOptions = {
+       cols,
+@@ -528,15 +613,29 @@ export class TerminalSession implements SessionListener {
+       focusTerminal: () => this.view.reveal(),
+       progress: (state, pct) => this.onProgress(state, pct),
+       programStatus: (r) => this.onProgramStatus(r),
+-      semanticPrompt: (ev) => this.onSemanticPrompt(ev),
++      semanticPrompt: (ev) => {
++        if (!this.muteSemantic) this.onSemanticPrompt(ev);
++      },
++      log: (m) => this.host.log.warn(`Session ${this.number}: ${m}`),
+       reset: () => {
+         this.sequenceTitle = undefined;
+         this.tabTitle = undefined;
+         this.status.clear();
+         this.host.onStatusChanged(this);
+         this.updateTitle();
++        this.resetSettings();
+       },
+       unknownSequence: (seq) => this.host.onSequence(this, seq),
++      control: (cmd) => this.control(cmd),
++      variable: (name) => this.variable(name),
++      features: () => {
++        const f = featureFlags((k, d) => this.setting(k, d));
++        return { notifications: f.notifications, progress: f.progress };
++      },
++      font: () => {
++        const c = this.config();
++        return { family: c.fontFamily, size: c.fontSize };
++      },
+       colorScheme: () => this.platform.colorScheme(),
+       error: (e) => this.host.log.error(`[engine ${this.number}] ${(e as Error).stack ?? e}`),
+     });
+@@ -550,6 +649,7 @@ export class TerminalSession implements SessionListener {
+     try {
+       client = await this.host.sidecar();
+       plan = this.host.planLaunch(this.cwd, this.options);
++      await this.startSettingsProfile();
+       this.engine = this.createEngine(cols, rows);
+     } catch (e) {
+       this.failed(`Could not start the terminal: ${(e as Error).message}`);
+@@ -559,6 +659,7 @@ export class TerminalSession implements SessionListener {
+     this.rows = rows;
+     this.engine.setMetrics(this.metrics);
+     this.engine.resize(cols, rows, this.metrics);
++    if (this.profile) this.pushConfig();
+     this.sidecarClient = client;
+     this.sessionId = client.allocateId();
+     this.cwd = plan.cwd;
+@@ -805,6 +906,457 @@ export class TerminalSession implements SessionListener {
+     if (e.term.getMode(Modes.REPORT_COLOR_SCHEME)) this.sidecarClient?.input(this.sessionId, `\x1b[?997;${dark ? 1 : 2}n`);
+   }
+ 
++  // ---- OSC 1337 / OSC 50 (PLAN-osc1337-osc50-control §5) -----------------
++
++  /**
++   * OSC 1337 ReportVariable (§5.1), for a name without `session.`; the
++   * engine answers `columns` and `rows` itself. Names that are not known
++   * (yet) get an empty value. Never the environment or files (§9).
++   */
++  private variable(name: string): string | undefined {
++    switch (name) {
++      case 'name':
++        return this.baseTitle;
++      case 'path':
++        return this.cwd;
++      case 'profileName':
++        return this.profile?.spec;
++      case 'termid':
++        return this.sessionId ? String(this.sessionId) : undefined;
++      case 'hostname':
++        return this.remoteHost?.host;
++      case 'username':
++        return this.remoteHost?.user;
++      default:
++        return name.startsWith('user.') ? this.userVars.get(name.slice('user.'.length)) : undefined;
++    }
++  }
++
++  /**
++   * The commands the engine hands over (§5.2–§5.7). Step 3 acts on the ones
++   * that change how the tab looks; the rest are consumed with no effect until
++   * their step.
++   */
++  private control(cmd: ControlCommand): void {
++    if (cmd.kind === 'osc50') {
++      this.osc50(cmd.command);
++      return;
++    }
++    switch (cmd.key) {
++      case 'CursorShape':
++        this.cursorShape(parseCursorShape(cmd.value));
++        break;
++      case 'SetColors':
++        this.setColors(cmd.value);
++        break;
++      case 'HighlightCursorLine': {
++        const on = /^(yes|true|1)$/i.test(cmd.value ?? '') ? true : /^(no|false|0)$/i.test(cmd.value ?? '') ? false : undefined;
++        if (on !== undefined) this.applyOverrides([['highlightCursorLine', on]]);
++        break;
++      }
++      case 'ClearScrollback':
++        this.engine?.injectNow(CLEAR_SCROLLBACK);
++        break;
++      case 'RemoteHost':
++        this.setRemoteHost(cmd.value);
++        break;
++      case 'SetUserVar':
++        this.setUserVar(cmd.value);
++        break;
++      case 'SetMark':
++        this.setMark();
++        break;
++      case 'Notification': {
++        const n = parseNotification(cmd.value);
++        if (n) this.notify([n.title, n.subtitle].filter(Boolean).join(' - '), n.message);
++        break;
++      }
++      case 'RequestAttention': {
++        const a = parseAttention(cmd.value);
++        if (a) this.requestAttention(a);
++        break;
++      }
++      default:
++        break;
++    }
++  }
++
++  // ---- session information (§5.3) -----------------------------------------
++
++  private setRemoteHost(value: string | undefined): void {
++    const r = parseRemoteHost(value);
++    if (r === undefined) return;
++    this.remoteHost = r === 'clear' ? undefined : r;
++    this.scheduleCheckpoint();
++  }
++
++  private setUserVar(value: string | undefined): void {
++    const v = parseUserVar(value);
++    if (v.kind === 'invalid') return;
++    if (v.kind === 'tooLarge') {
++      this.host.log.warn(`Session ${this.number}: SetUserVar ${JSON.stringify(v.name)} refused: ${v.bytes} bytes is over ${MAX_USER_VAR_BYTES}`);
++      return;
++    }
++    if (!this.userVars.has(v.name) && this.userVars.size >= MAX_USER_VARS) {
++      this.host.log.warn(`Session ${this.number}: SetUserVar ${JSON.stringify(v.name)} refused: ${MAX_USER_VARS} variables already`);
++      return;
++    }
++    const changed = this.userVars.get(v.name) !== v.value;
++    this.userVars.set(v.name, v.value);
++    if (!changed) return;
++    this.scheduleCheckpoint();
++    try {
++      this.host.onUserVar?.(this, v.name, v.value);
++    } catch (e) {
++      this.host.log.error(`Session ${this.number}: onUserVar: ${(e as Error).message}`);
++    }
++  }
++
++  /** This tab's user variables (a copy). */
++  get userVariables(): Record<string, string> {
++    return Object.fromEntries(this.userVars);
++  }
++
++  /** Where the shell says it runs (RemoteHost), if it said. */
++  get remote(): RemoteHost | undefined {
++    return this.remoteHost && { ...this.remoteHost };
++  }
++
++  /** Takes RemoteHost and the user variables back from a checkpoint (checked again). */
++  private restoreSession1337(meta: SessionInfo['meta']): void {
++    this.remoteHost = undefined;
++    this.userVars = new Map();
++    const rh = meta?.remoteHost as Partial<RemoteHost> | undefined;
++    if (rh && typeof rh.host === 'string') {
++      const r = parseRemoteHost(`${typeof rh.user === 'string' && rh.user ? `${rh.user}@` : ''}${rh.host}`);
++      if (r && r !== 'clear') this.remoteHost = r;
++    }
++    const uv = meta?.userVars;
++    if (uv && typeof uv === 'object' && !Array.isArray(uv)) {
++      for (const [k, v] of Object.entries(uv as Record<string, unknown>)) {
++        if (this.userVars.size >= MAX_USER_VARS) break;
++        if (typeof v !== 'string' || k.length > 128 || /[\u0000-\u001f\u007f]/.test(k) || new TextEncoder().encode(v).length > MAX_USER_VAR_BYTES) continue;
++        this.userVars.set(k, v);
++      }
++    }
++  }
++
++  /**
++   * SetMark: the cursor's line joins Scroll to Previous/Next Command, as a
++   * prompt-style mark (OSC 133;A). Command navigation reads only OSC 133 row
++   * flags, so this is the §14.6 fallback; libghostty-vt's tracked references
++   * are not used. The bytes reach both engines at this point of the stream;
++   * the semantic-prompt event they cause is not the program's. Only A is
++   * written: a following C (command output) would clear the row's mark.
++   * In the middle of a line the cursor goes to column 0 for the mark and
++   * back (A would otherwise start a new line).
++   * What follows counts as prompt text until the program's next 133;C or
++   * 133;A. Not on the alternate screen (it has no scrollback to navigate).
++   */
++  private setMark(): void {
++    const e = this.engine;
++    if (!e || e.term.altScreen) return;
++    const x = e.term.cursorX;
++    // 133;A at a column other than 0 first moves to a new line. Go to column 0
++    // and back instead, so the program's text stays on the marked line. (At
++    // the last column a wrap may be pending, which the way back would lose:
++    // there the new line is taken.)
++    const inLine = x > 0 && x < e.term.cols - 1;
++    this.muteSemantic = true;
++    try {
++      e.injectNow(inLine ? `\r\x1b]133;A\x1b\\\x1b[${x + 1}G` : '\x1b]133;A\x1b\\');
++    } finally {
++      this.muteSemantic = false;
++    }
++  }
++
++  // ---- attention (§5.4) --------------------------------------------------
++
++  /**
++   * RequestAttention. `yes` and `once` mark the tab until it is focused (or
++   * `no`), and ask the window for attention: critical for `yes`,
++   * informational for `once` and `fireworks`. Nothing happens when the tab
++   * is already in front with the window focused. VS Code has no API to flash
++   * the window, so there a message is shown as `codeGty.notifications` allows.
++   */
++  private requestAttention(a: AttentionRequest): void {
++    if (a === 'no') {
++      this.clearAttention(true);
++      return;
++    }
++    if (this.view.active && this.platform.windowFocused()) return;
++    if (!this.attention) {
++      this.attention = true;
++      this.updateTitle();
++      if (this.wantsNotification()) {
++        void this.platform.showMessage('info', `${this.title}: needs your attention`, {}, { title: 'Show Terminal' }).then((c) => {
++          if (c) this.view.reveal();
++        });
++      }
++    }
++    this.platform.requestAttention?.(a === 'yes' ? 'critical' : 'informational');
++  }
++
++  /** The tab was focused, or RequestAttention=no. */
++  private clearAttention(explicit = false): void {
++    if (!this.attention) {
++      if (explicit) this.platform.requestAttention?.('none');
++      return;
++    }
++    this.attention = false;
++    this.updateTitle();
++    this.platform.requestAttention?.('none');
++  }
++
++  // ---- how the tab looks (§5.2, §5.7) ------------------------------------
++
++  /** The cursor as the engine has it now: the shape (hollow counts as a block) and whether it blinks. */
++  private currentCursor(): { shape: CursorShape; blinking: boolean } {
++    const e = this.engine;
++    if (!e) return { shape: 'block', blinking: false };
++    const rs = new RenderState(e.vt);
++    try {
++      rs.update(e.term);
++      const c = rs.cursor();
++      return { shape: c.style === 'hollow' ? 'block' : c.style, blinking: c.blinking };
++    } finally {
++      rs.dispose();
++    }
++  }
++
++  /** `CursorShape`: DECSCUSR, blinking when `cursorBlinking` is on. */
++  private cursorShape(shape: CursorShape | undefined): void {
++    if (shape) this.engine?.injectNow(decscusr(shape, this.config().cursorBlink));
++  }
++
++  private currentPalette(): number[] {
++    return this.engine?.term.palette() ?? [];
++  }
++
++  /** Sets overrides together: all are checked first, and nothing changes if one is refused. */
++  private applyOverrides(pairs: [string, unknown][], unset: string[] = []): boolean {
++    let next = this.overrides;
++    for (const [name, value] of pairs) {
++      const r = setOverride(next, name, value);
++      if (!r.ok) {
++        this.host.log.warn(`Session ${this.number}: ${r.message}`);
++        return false;
++      }
++      next = r.overrides;
++    }
++    for (const name of unset) {
++      const r = unsetOverride(next, name);
++      if (r.ok) next = r.overrides;
++    }
++    this.overrides = next;
++    this.settingsChanged();
++    return true;
++  }
++
++  /** `SetColors=<key>=<value>`. */
++  private setColors(value: string | undefined): void {
++    const sc = parseSetColors(value);
++    const e = this.engine;
++    if (!sc || !e) return;
++    const rgb = (c: ColorValue) => resolveColor(c, this.currentPalette());
++    switch (sc.kind) {
++      case 'dynamic': {
++        const c = rgb(sc.color);
++        if (c !== undefined) e.injectNow(dynamicColor(sc.code, c));
++        break;
++      }
++      case 'palette': {
++        const c = rgb(sc.color);
++        if (c !== undefined) e.injectNow(paletteColor(sc.index, c));
++        break;
++      }
++      case 'override': {
++        const c = rgb(sc.color);
++        if (c !== undefined) this.applyOverrides([[`colors.${sc.name}`, hexColor(c)]]);
++        break;
++      }
++      case 'preset':
++        this.applyPreset(sc.name);
++        break;
++      case 'tab': {
++        const c = sc.color ? rgb(sc.color) : undefined;
++        if (!sc.color || c !== undefined) this.setTabColor(c === undefined ? undefined : hexColor(c));
++        break;
++      }
++      case 'ignored':
++        break;
++    }
++  }
++
++  /**
++   * `SetColors=preset=<name>`: the colours of `codeGty.settingsProfiles[<name>]`,
++   * as this tab's overrides, colour by colour. Only a name in the setting is
++   * looked up (never a file); an unknown name does nothing.
++   */
++  private applyPreset(name: string): void {
++    const profiles = this.setting<unknown>('settingsProfiles', {});
++    if (typeof profiles !== 'object' || profiles === null || !Object.prototype.hasOwnProperty.call(profiles, name)) return;
++    const colors = presetValues((profiles as Record<string, unknown>)[name]).values['codeGty.colors'];
++    if (typeof colors !== 'object' || colors === null) return;
++    this.applyOverrides(Object.entries(colors).map(([k, v]) => [`colors.${k}`, v]));
++  }
++
++  private tabColor: string | undefined;
++
++  /** The tab's colour dot (VS Code); not kept in the checkpoint. */
++  private setTabColor(color: string | undefined): void {
++    this.tabColor = color;
++    this.platform.setTabColor(this.view, color);
++  }
++
++  /** OSC 50: the font (xterm) and the cursor (Konsole). The query is answered by the engine. */
++  private osc50(cmd: Exclude<Osc50Command, { kind: 'query' }>): void {
++    switch (cmd.kind) {
++      case 'font':
++        this.applyOverrides([...(cmd.family ? [['font', cmd.family] as [string, unknown]] : []), ...(cmd.size !== undefined ? [['size', cmd.size] as [string, unknown]] : [])]);
++        break;
++      case 'step': {
++        const size = Math.min(LIMITS.fontSize[1], Math.max(LIMITS.fontSize[0], this.config().fontSize + cmd.delta));
++        this.applyOverrides([['size', size]]);
++        break;
++      }
++      case 'default':
++        this.applyOverrides([], ['font', 'size']);
++        break;
++      case 'entry': {
++        const family = BUNDLED_FAMILIES[cmd.index - 1];
++        if (family) this.applyOverrides([['font', `'${family}', monospace`]]);
++        break;
++      }
++      case 'konsole':
++        for (const { key, value } of cmd.settings) this.konsole(key, value);
++        break;
++      case 'invalid':
++        break;
++    }
++  }
++
++  private konsoleCursorColor: number | undefined;
++
++  private konsole(key: string, value: string): void {
++    const e = this.engine;
++    if (!e) return;
++    switch (key) {
++      case 'CursorShape':
++        this.cursorShape(parseCursorShape(value));
++        break;
++      case 'BlinkingCursorEnabled':
++        if (value === '0' || value === '1') e.injectNow(decscusr(this.currentCursor().shape, value === '1'));
++        break;
++      case 'CustomCursorColor': {
++        const c = parseColorValue(value);
++        if (!c || !('rgb' in c)) return;
++        this.konsoleCursorColor = c.rgb;
++        e.injectNow(dynamicColor(12, c.rgb));
++        break;
++      }
++      case 'UseCustomCursorColor':
++        if (value === '0') e.injectNow(RESET_CURSOR_COLOR);
++        else if (value === '1' && this.konsoleCursorColor !== undefined) e.injectNow(dynamicColor(12, this.konsoleCursorColor));
++        break;
++      default:
++        break; // AnimatingCursorEnabled
++    }
++  }
++
++  // ---- settings layers (PLAN-osc1337-osc50-control §4.1) -----------------
++
++  /** The tab's settings profile spec; undefined when it has none. */
++  get settingsProfile(): string | undefined {
++    return this.profile?.spec;
++  }
++
++  /** The tab's overrides, by full key (a copy). */
++  get settingsOverrides(): Settings {
++    return { ...this.overrides };
++  }
++
++  /** Changes one setting for this tab only: a §4.2 key, short or full, or `colors.<name>`. */
++  setOverride(name: string, value: unknown): Result<object> {
++    const r = setOverride(this.overrides, name, value);
++    if (!r.ok) return r;
++    this.overrides = r.overrides;
++    this.settingsChanged();
++    return { ok: true };
++  }
++
++  /** Removes one of this tab's overrides (or one colour of `colors`). */
++  unsetOverride(name: string): Result<object> {
++    const r = unsetOverride(this.overrides, name);
++    if (!r.ok) return r;
++    this.overrides = r.overrides;
++    this.settingsChanged();
++    return { ok: true };
++  }
++
++  /** Removes all of this tab's overrides. */
++  clearOverrides(): void {
++    this.overrides = {};
++    this.settingsChanged();
++  }
++
++  /**
++   * Switches this tab's settings profile (`''`: back to settings). The
++   * overrides for keys the new profile sets go; the others stay. An
++   * unknown or unreadable profile changes nothing.
++   */
++  async switchProfile(spec: string): Promise<ProfileResult> {
++    const r = await this.resolveProfile(spec);
++    if (r.ok) {
++      this.overrides = overridesAfterProfileSwitch(this.overrides, r.values);
++      this.profile = spec ? { spec, values: r.values } : undefined;
++      this.settingsChanged();
++    }
++    return r;
++  }
++
++  private resolveProfile(spec: string): Promise<ProfileResult> {
++    return resolveProfileSpec(spec, { profiles: this.setting<unknown>('settingsProfiles', {}) });
++  }
++
++  /** A new session starts with `codeGty.settingsProfile`, and RIS comes back to it. */
++  private async startSettingsProfile(): Promise<void> {
++    const spec = this.setting<unknown>('settingsProfile', '');
++    if (typeof spec !== 'string' || !spec) return;
++    const r = await this.resolveProfile(spec);
++    if (!r.ok) {
++      this.host.log.warn(`codeGty.settingsProfile ${JSON.stringify(spec)}: ${r.message}`);
++      return;
++    }
++    this.startProfile = { spec, values: r.values };
++    this.profile = this.startProfile;
++  }
++
++  /**
++   * RIS: no overrides, and the profile the tab started with. Called from the
++   * engine's `reset` effect, which RIS fires and DECSTR does not.
++   */
++  private resetSettings(): void {
++    if (!Object.keys(this.overrides).length && sameProfile(this.profile, this.startProfile)) return;
++    this.overrides = {};
++    this.profile = this.startProfile;
++    // This runs inside the engine's write: apply the config once it returns.
++    queueMicrotask(() => this.settingsChanged());
++  }
++
++  /** Takes the settings layers back from a checkpoint. True if there were any. */
++  private restoreSettings(meta: SessionInfo['meta']): boolean {
++    this.overrides = profileValues(meta?.overrides).values;
++    this.profile = restoreProfile(meta?.profile);
++    this.startProfile = restoreProfile(meta?.startProfile);
++    return !!this.profile || Object.keys(this.overrides).length > 0;
++  }
++
++  private settingsChanged(): void {
++    this.pushConfig();
++    this.scheduleCheckpoint();
++  }
++
+   // ---- actions -----------------------------------------------------------
+ 
+   /** Pastes through the host engine, which applies bracketed paste and Kitty paste events. */
+diff --git a/extension/src/core/platform.ts b/extension/src/core/platform.ts
+index 935f147..6f02332 100644
+--- a/extension/src/core/platform.ts
++++ b/extension/src/core/platform.ts
+@@ -5,6 +5,7 @@
+ 
+ import type { HostToWebview, WebviewConfig } from '../shared/messages';
+ import type { Platform as KeyPlatform } from '../shared/keys';
++import type { SettingsLayers } from './control';
+ 
+ export interface Disposable {
+   dispose(): void;
+@@ -53,8 +54,11 @@ export interface Platform {
+   setting<T>(key: string, fallback: T): T;
+   /** A `terminal.integrated.*` setting (the native app has its own equivalents). */
+   terminalSetting<T>(key: string, fallback: T): T;
+-  /** Everything the terminal page needs to draw and handle keys. */
+-  webviewConfig(): WebviewConfig;
++  /**
++   * Everything the terminal page needs to draw and handle keys. With
++   * `layers`, a tab's settings profile and overrides come before the settings.
++   */
++  webviewConfig(layers?: SettingsLayers): WebviewConfig;
+   readonly workspaceName: string | undefined;
+   readonly log: Logger;
+   readonly clipboard: { readText(): Promise<string>; writeText(text: string): Promise<void> };
+@@ -66,4 +70,20 @@ export interface Platform {
+   /** Shows that something is in progress (the status bar in VS Code) until `done`. */
+   progress(title: string): { report(message: string): void; done(): void };
+   openLink(kind: 'url' | 'file', text: string, cwd: string | undefined): Promise<void>;
++  /**
++   * OSC 1337 `SetColors=tab=`: shows a coloured dot as the tab's icon (`#rrggbb`),
++   * or the usual icon again (undefined). Hosts with no tabs do nothing.
++   */
++  setTabColor(view: TerminalView, color: string | undefined): void;
++  /**
++   * The machine's hostname, for telling whether OSC 1337 `RemoteHost` is this
++   * machine. Absent: nothing counts as this machine.
++   */
++  hostname?(): string | undefined;
++  /**
++   * OSC 1337 `RequestAttention`: asks the window to attract the user's
++   * attention (critical until focused, informational once), or withdraws it
++   * (`none`). Absent where the host has no such thing (VS Code).
++   */
++  requestAttention?(kind: 'critical' | 'informational' | 'none'): void;
+ }
+diff --git a/extension/src/core/sidecarClient.ts b/extension/src/core/sidecarClient.ts
+index 2e20398..fdecd2b 100644
+--- a/extension/src/core/sidecarClient.ts
++++ b/extension/src/core/sidecarClient.ts
+@@ -42,7 +42,12 @@ export interface SessionInfo {
+   cols: number;
+   rows: number;
+   created: number;
+-  meta: { title?: string; cwd?: string; name?: string; workspace?: string } | null;
++  /**
++   * What the owning window saved with its last checkpoint. The settings
++   * layers (`overrides`, `profile`, `startProfile`) are checked again when
++   * restored.
++   */
++  meta: { title?: string; cwd?: string; name?: string; workspace?: string; overrides?: unknown; profile?: unknown; startProfile?: unknown; remoteHost?: unknown; userVars?: unknown } | null;
+ }
+ 
+ /** A claimed session's state. */
+diff --git a/extension/src/manager.ts b/extension/src/manager.ts
+index cc79dca..34d1464 100644
+--- a/extension/src/manager.ts
++++ b/extension/src/manager.ts
+@@ -31,6 +31,9 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+   private readonly sequenceEmitter = new vscode.EventEmitter<{ session: TerminalSession; sequence: UnknownSequence }>();
+   /** OSC and APC sequences libghostty-vt does not implement, for other extensions. */
+   readonly onDidReceiveSequence = this.sequenceEmitter.event;
++  private readonly userVarEmitter = new vscode.EventEmitter<{ session: TerminalSession; name: string; value: string }>();
++  /** OSC 1337 SetUserVar, for other extensions. */
++  readonly onDidChangeUserVar = this.userVarEmitter.event;
+   readonly extensionUri: vscode.Uri;
+   readonly extensionVersion: string;
+   private module: WebAssembly.Module | undefined;
+@@ -52,6 +55,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+       this.openEmitter,
+       this.closeEmitter,
+       this.sequenceEmitter,
++      this.userVarEmitter,
+       this.statusItem,
+       vscode.window.onDidChangeActiveColorTheme((t) => {
+         const dark = t.kind === vscode.ColorThemeKind.Dark || t.kind === vscode.ColorThemeKind.HighContrast;
+@@ -206,6 +210,10 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+     this.sequenceEmitter.fire({ session: s, sequence });
+   }
+ 
++  onUserVar(session: TerminalSession, name: string, value: string): void {
++    this.userVarEmitter.fire({ session, name, value });
++  }
++
+   /** Shows what the active terminal's program reports (OSC 7501) in the status bar. */
+   onStatusChanged(s: TerminalSession): void {
+     const active = this.activeSession;
+diff --git a/extension/src/api.ts b/extension/src/api.ts
+index cb06f43..b070a8f 100644
+--- a/extension/src/api.ts
++++ b/extension/src/api.ts
+@@ -23,6 +23,8 @@ export interface GtyTerminal {
+   readonly cwd: string | undefined;
+   /** Exit code of the last command (OSC 133;D), if the shell reported one. */
+   readonly lastExitCode: number | undefined;
++  /** The variables the terminal's programs set with OSC 1337 `SetUserVar` (at most 64, each up to 4 KiB). */
++  readonly userVars: Readonly<Record<string, string>>;
+   /** The visible screen as plain text. */
+   readScreen(): string;
+   /** Screen and scrollback as plain text (last `lines` lines). */
+@@ -49,6 +51,8 @@ export interface CodeGtyApi {
+    * everything after `ESC ]`, raw. APC sequences come with `id` 'apc'.
+    */
+   readonly onDidReceiveSequence: vscode.Event<{ terminal: GtyTerminal; id: string; content: Uint8Array }>;
++  /** A program set a user variable with OSC 1337 `SetUserVar=<name>=<base64>` (also fires when it is set again to a new value). */
++  readonly onDidChangeUserVar: vscode.Event<{ terminal: GtyTerminal; name: string; value: string }>;
+ }
+ 
+ export function createApi(manager: TerminalManager): CodeGtyApi {
+@@ -69,6 +73,9 @@ export function createApi(manager: TerminalManager): CodeGtyApi {
+         get lastExitCode() {
+           return s.lastExitCode;
+         },
++        get userVars() {
++          return s.userVariables;
++        },
+         readScreen: () => s.screenText(),
+         readOutput: (lines) => s.recentOutput(lines),
+         lastCommandOutput: () => s.lastCommandOutput(),
+@@ -99,6 +106,8 @@ export function createApi(manager: TerminalManager): CodeGtyApi {
+       return s ? wrap(s) : undefined;
+     },
+     contributeEnvironment: (key, variables) => manager.contributeEnvironment(key, variables),
++    onDidChangeUserVar: (listener, thisArgs, disposables) =>
++      manager.onDidChangeUserVar(({ session, name, value }) => listener.call(thisArgs, { terminal: wrap(session), name, value }), undefined, disposables),
+     onDidReceiveSequence: (listener, thisArgs, disposables) =>
+       manager.onDidReceiveSequence(
+         ({ session, sequence }) => {
+diff --git a/extension/src/session.ts b/extension/src/session.ts
+index 4dd79d1..218f0e9 100644
+--- a/extension/src/session.ts
++++ b/extension/src/session.ts
+@@ -2,6 +2,7 @@
+ // shown in a webview panel, with VS Code providing settings, the clipboard,
+ // messages and progress.
+ 
++import * as os from 'node:os';
+ import * as vscode from 'vscode';
+ import type { Disposable, MessageItem, Platform, TerminalView } from './core/platform';
+ import { SessionHost as CoreHost, TerminalSession as CoreSession, CreateOptions } from './core/session';
+@@ -49,12 +50,27 @@ export function vscodePlatform(log: vscode.LogOutputChannel): Platform {
+       return { report: (m) => report?.(m), done };
+     },
+     openLink,
++    hostname: () => os.hostname(),
++    setTabColor: (view, color) => (view as PanelView).setTabColor(color),
+   };
+ }
+ 
+ /** A webview panel as the session's view. */
+ class PanelView implements TerminalView {
+-  constructor(readonly panel: vscode.WebviewPanel) {}
++  /** The usual icon, which a colour dot replaces. */
++  private defaultIcon: vscode.WebviewPanel['iconPath'];
++  constructor(readonly panel: vscode.WebviewPanel) {
++    this.defaultIcon = panel.iconPath;
++  }
++  /** `SetColors=tab=`: a dot of this colour (`#rrggbb`) as the tab's icon, or the usual icon (undefined). */
++  setTabColor(color: string | undefined): void {
++    if (color === undefined) {
++      this.panel.iconPath = this.defaultIcon;
++      return;
++    }
++    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="${color}"/></svg>`;
++    this.panel.iconPath = vscode.Uri.parse(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
++  }
+   get active(): boolean {
+     return this.panel.active;
+   }
+diff --git a/extension/native/platform.ts b/extension/native/platform.ts
+index 57579de..c80c652 100644
+--- a/extension/native/platform.ts
++++ b/extension/native/platform.ts
+@@ -6,8 +6,34 @@ import { buildWebviewConfig, SettingsSection } from '../src/core/config';
+ import type { MessageItem, Platform } from '../src/core/platform';
+ import type { Boot } from './boot';
+ import { request, send } from './ipc';
++import { inBrowser } from './boot';
+ import { showMessage } from './ui';
+ 
++/** Browser mode: the page's title blinks until the window is focused (there is no window to flag). */
++let blink: { timer: ReturnType<typeof setInterval>; stop: () => void } | undefined;
++const MARK = '\u25cf ';
++
++function blinkTitle(on: boolean): void {
++  if (!on) {
++    blink?.stop();
++    return;
++  }
++  if (blink) return;
++  const strip = () => {
++    if (document.title.startsWith(MARK)) document.title = document.title.slice(MARK.length);
++  };
++  // Toggles a marker in front of whatever the title is now, so a title that changes meanwhile is kept.
++  const timer = setInterval(() => (document.title.startsWith(MARK) ? strip() : (document.title = MARK + document.title)), 800);
++  const stop = () => {
++    clearInterval(timer);
++    window.removeEventListener('focus', stop);
++    strip();
++    blink = undefined;
++  };
++  window.addEventListener('focus', stop);
++  blink = { timer, stop };
++}
++
+ export function nativePlatform(boot: Boot): Platform {
+   const read = (section: SettingsSection, key: string) => boot.settings[`${section}.${key}`];
+   const log = (level: 'info' | 'warn' | 'error') => (message: string) => {
+@@ -18,7 +44,7 @@ export function nativePlatform(boot: Boot): Platform {
+     os: boot.os,
+     setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
+     terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
+-    webviewConfig: () => buildWebviewConfig(read, boot.os),
++    webviewConfig: (layers) => buildWebviewConfig(read, boot.os, layers),
+     workspaceName: undefined,
+     log: { info: log('info'), warn: log('warn'), error: log('error') },
+     clipboard: {
+@@ -26,6 +52,11 @@ export function nativePlatform(boot: Boot): Platform {
+       writeText: async (text) => send({ type: 'clipboardWrite', text }),
+     },
+     windowFocused: () => document.hasFocus(),
++    hostname: () => boot.hostname,
++    requestAttention: (kind) => {
++      if (inBrowser) blinkTitle(kind !== 'none');
++      else send({ type: 'attention', kind });
++    },
+     colorScheme: () => (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
+     showMessage: <T extends MessageItem>(level: 'info' | 'warning', text: string, options: { modal?: boolean }, ...items: T[]) => {
+       // Not looking at the window: the desktop shows it too.
+@@ -34,6 +65,8 @@ export function nativePlatform(boot: Boot): Platform {
+     },
+     // The tab title already shows progress; the window has no status bar.
+     progress: () => ({ report: () => undefined, done: () => undefined }),
++    // No tabs in the native app: the colour has nowhere to go.
++    setTabColor: () => undefined,
+     openLink: async (kind, text) => {
+       // Web links only for now: with no editor, a file link has nowhere to open.
+       if (kind === 'url' && /^https?:\/\//i.test(text)) send({ type: 'open', url: text });
+diff --git a/extension/native/ipc.ts b/extension/native/ipc.ts
+index b86cb7c..c1adb0b 100644
+--- a/extension/native/ipc.ts
++++ b/extension/native/ipc.ts
+@@ -12,6 +12,8 @@ export type ToRust =
+   | { type: 'clipboardWrite'; text: string }
+   | { type: 'clipboardRead'; id: number }
+   | { type: 'notify'; title: string; body: string }
++  /** The window flags itself (the taskbar, the dock) until focused (`critical`), once (`informational`), or stops (`none`). The app only: browser mode blinks the page's title instead. */
++  | { type: 'attention'; kind: 'critical' | 'informational' | 'none' }
+   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
+   /** Ends the app: the session is closed. */
+   | { type: 'quit' }
+diff --git a/extension/native/boot.ts b/extension/native/boot.ts
+index e7d39a1..70817d9 100644
+--- a/extension/native/boot.ts
++++ b/extension/native/boot.ts
+@@ -14,6 +14,8 @@ export interface Boot {
+   /** The app's environment, for the shell's. */
+   env: Record<string, string>;
+   home: string;
++  /** This machine's hostname (OSC 1337 RemoteHost is compared with it). */
++  hostname?: string;
+   /** The user's login shell. */
+   shell: string;
+   /** Where the app unpacked shell-integration/. */
+diff --git a/app/src/main.rs b/app/src/main.rs
+index 7f4723e..738555c 100644
+--- a/app/src/main.rs
++++ b/app/src/main.rs
+@@ -26,7 +26,7 @@ use std::borrow::Cow;
+ use std::time::{Duration, Instant};
+ use tao::event::{Event, WindowEvent};
+ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+-use tao::window::WindowBuilder;
++use tao::window::{UserAttentionType, WindowBuilder};
+ use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
+ use wry::WebViewBuilder;
+ 
+@@ -41,6 +41,8 @@ enum FromPage {
+     ClipboardWrite { text: String },
+     ClipboardRead { id: u64 },
+     Notify { title: String, body: String },
++    /// The window asks for attention: `critical`, `informational`, or `none` to stop.
++    Attention { kind: String },
+     Log { level: String, message: String },
+     Quit,
+     /// Browser mode only (sessions to end when the page is gone).
+@@ -240,6 +242,12 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+                     });
+                 }
+                 FromPage::Notify { title, body } => boot::notify(&title, &body),
++                FromPage::Attention { kind } => match kind.as_str() {
++                    "critical" => window.request_user_attention(Some(UserAttentionType::Critical)),
++                    "informational" => window.request_user_attention(Some(UserAttentionType::Informational)),
++                    "none" => window.request_user_attention(None),
++                    _ => {}
++                },
+                 FromPage::Log { level, message } => eprintln!("[gty {level}] {message}"),
+                 FromPage::Quit => *control_flow = ControlFlow::Exit,
+                 FromPage::Session {} => {}
+diff --git a/sidecar/src/native/boot.rs b/sidecar/src/native/boot.rs
+index 4627504..bbe178e 100644
+--- a/sidecar/src/native/boot.rs
++++ b/sidecar/src/native/boot.rs
+@@ -113,6 +113,25 @@ pub enum Mode {
+     Browser,
+ }
+ 
++/// This machine's hostname (the page compares OSC 1337 `RemoteHost` with it).
++fn hostname() -> String {
++    #[cfg(unix)]
++    {
++        let mut buf = [0u8; 256];
++        // SAFETY: the buffer is 256 bytes and gethostname writes at most that many, ending in NUL when it fits.
++        let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
++        if ok {
++            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
++            return String::from_utf8_lossy(&buf[..end]).into_owned();
++        }
++        String::new()
++    }
++    #[cfg(not(unix))]
++    {
++        std::env::var("COMPUTERNAME").unwrap_or_default()
++    }
++}
++
+ /// The page's start-up data (native/boot.ts): the bridge's address, and
+ /// what the session code needs to start a shell, or the session to claim
+ /// instead (`gty --attach`).
+@@ -129,6 +148,7 @@ pub fn boot(ws: &str, version: &str, shell_integration: &Path, mode: Mode, attac
+         "nodePlatform": node_platform,
+         "env": env,
+         "home": home,
++        "hostname": hostname(),
+         "shell": login_shell(),
+         "shellIntegrationDir": shell_integration,
+         "settings": read_settings(&settings_path),
+@@ -251,4 +271,13 @@ mod tests {
+         assert_eq!(viewer(&mut vec![], &json!({ "gty.viewer": "browser" })).unwrap().0, Viewer::Browser);
+         assert!(viewer(&mut vec![], &json!({ "gty.viewer": "tv" })).is_err());
+     }
++
++    #[test]
++    fn hostname_is_one_clean_line() {
++        let h = hostname();
++        assert!(!h.contains('\0') && !h.contains('\n'));
++        // On unix the kernel always has a name; the page compares RemoteHost with it.
++        #[cfg(unix)]
++        assert!(!h.is_empty());
++    }
+ }
+diff --git a/extension/test/conformance/realSession.ts b/extension/test/conformance/realSession.ts
+new file mode 100644
+index 0000000..1014e64
+--- /dev/null
++++ b/extension/test/conformance/realSession.ts
+@@ -0,0 +1,181 @@
++// A real tab without a window: core/session.ts (the session code every UI
++// runs) on a real gty-sidecar, with a page that only acknowledges output and
++// reports fixed metrics. What the session writes to the PTY (replies) is
++// recorded. Shared by the conformance tests; not a test file itself.
++
++import { existsSync, readFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { buildWebviewConfig } from '../../src/core/config';
++import type { CreateOptions, SessionHost } from '../../src/core/session';
++import { TerminalSession } from '../../src/core/session';
++import type { Disposable, MessageItem, Platform, TerminalView } from '../../src/core/platform';
++import type { HostToWebview } from '../../src/shared/messages';
++import { SidecarClient } from '../../src/sidecar';
++
++export const BIN =
++  process.env.GTY_SIDECAR ??
++  [join(__dirname, '../../../sidecar/target/debug/gty-sidecar'), join(__dirname, '../../../sidecar/target/release/gty-sidecar')].find(existsSync);
++export const REPO_ROOT = join(__dirname, '..', '..', '..');
++export const ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: tmpdir(), TERM: 'xterm-256color', LANG: 'C.UTF-8' };
++
++const vtModule = new WebAssembly.Module(readFileSync(process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm')));
++
++/** The page: shows nothing, acknowledges every output message at once. */
++class AckingView implements TerminalView {
++  active = true;
++  visible = true;
++  title = '';
++  closed = false;
++  /** Everything the session posted to the page. */
++  posts: HostToWebview[] = [];
++  private onMsg: ((raw: unknown) => void) | undefined;
++  post(msg: HostToWebview): void {
++    this.posts.push(msg);
++    if (msg.type === 'output' && msg.ack) queueMicrotask(() => this.send({ type: 'ack', bytes: msg.data.length }));
++  }
++  reveal(): void {}
++  dispose(): void {
++    this.closed = true;
++  }
++  onMessage(fn: (raw: unknown) => void): Disposable {
++    this.onMsg = fn;
++    return { dispose: () => undefined };
++  }
++  onViewState(): Disposable {
++    return { dispose: () => undefined };
++  }
++  onDispose(): Disposable {
++    return { dispose: () => undefined };
++  }
++  send(msg: unknown): void {
++    this.onMsg?.(msg);
++  }
++}
++
++export interface RealSessionOptions {
++  command: string;
++  args: string[];
++  cwd: string;
++  env?: Record<string, string>;
++  /** Settings by full key, e.g. `codeGty.osc52`. */
++  settings?: Record<string, unknown>;
++  create?: CreateOptions;
++  /** Whether the window has focus (default true) and what it calls this machine. */
++  windowFocused?: boolean;
++  hostname?: string;
++  cols?: number;
++  rows?: number;
++  /** What the page reports in `resize`: cells in device pixels, and its pixel ratio. */
++  metrics: { cellWidth: number; cellHeight: number; dpr: number };
++}
++
++export interface RealSession {
++  session: TerminalSession;
++  client: SidecarClient;
++  /** Everything the session wrote to the PTY, one entry per write, as latin1 text. */
++  inputs: string[];
++  errors: string[];
++  /** What the session posted to the page (config, output, ...), in order. */
++  posts: HostToWebview[];
++  /** The colours it asked the platform to give the tab (undefined: the usual icon), in order. */
++  tabColors: (string | undefined)[];
++  /** The platform's side: clipboard writes, messages shown, window attention requests, links opened, user variable events, warnings logged. */
++  clipboard: string[];
++  messages: string[];
++  attention: string[];
++  links: { kind: string; text: string }[];
++  userVars: { name: string; value: string }[];
++  logs: string[];
++  /** The tab: whether it is in front (the test may change it). */
++  view: { active: boolean; title: string; send(msg: unknown): void };
++  dispose(): void;
++}
++
++export async function startRealSession(o: RealSessionOptions): Promise<RealSession> {
++  const settings = o.settings ?? {};
++  const read = (section: string, key: string) => settings[`${section}.${key}`];
++  const errors: string[] = [];
++  const logs: string[] = [];
++  const clipboard: string[] = [];
++  const messages: string[] = [];
++  const attention: string[] = [];
++  const links: { kind: string; text: string }[] = [];
++  const userVars: { name: string; value: string }[] = [];
++  const log = { info: () => undefined, warn: (m: string) => void logs.push(m), error: (m: string) => void errors.push(m) };
++  const client = new SidecarClient(BIN!);
++  await client.start();
++  const inputs: string[] = [];
++  const tabColors: (string | undefined)[] = [];
++  const input = client.input.bind(client);
++  client.input = (id: number, d: Uint8Array | string) => {
++    inputs.push(typeof d === 'string' ? d : Buffer.from(d).toString('latin1'));
++    input(id, d);
++  };
++  const platform: Platform = {
++    os: 'linux',
++    setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
++    terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
++    webviewConfig: (layers) => buildWebviewConfig(read, 'linux', layers),
++    workspaceName: undefined,
++    log,
++    clipboard: { readText: async () => '', writeText: async (t) => void clipboard.push(t) },
++    windowFocused: () => o.windowFocused ?? true,
++    colorScheme: () => 'dark',
++    showMessage: <T extends MessageItem>(_level: 'info' | 'warning', text: string) => {
++      messages.push(text);
++      return Promise.resolve<T | undefined>(undefined);
++    },
++    progress: () => ({ report: () => undefined, done: () => undefined }),
++    openLink: async (kind, text) => void links.push({ kind, text }),
++    hostname: () => o.hostname,
++    requestAttention: (kind) => void attention.push(kind),
++    setTabColor: (_view, color) => void tabColors.push(color),
++  };
++  const host: SessionHost = {
++    platform,
++    extensionVersion: 'conformance',
++    log,
++    sidecar: async () => client,
++    vtModule: () => vtModule,
++    planLaunch: () => ({ shell: { command: o.command, args: o.args }, env: o.env ?? ENV, cwd: o.cwd, shellIntegration: false }),
++    onSessionFocused: () => undefined,
++    onSessionClosed: () => undefined,
++    onSequence: () => undefined,
++    onStatusChanged: () => undefined,
++    onUserVar: (_s, name, value) => void userVars.push({ name, value }),
++    reopen: () => undefined,
++    shuttingDown: false,
++  };
++  const view = new AckingView();
++  const session = new TerminalSession(host, view, 1, o.create ?? {}, false);
++  view.send({ type: 'ready' });
++  view.send({ type: 'resize', cols: o.cols ?? 100, rows: o.rows ?? 40, ...o.metrics });
++  return {
++    session,
++    client,
++    inputs,
++    errors,
++    posts: view.posts,
++    tabColors,
++    clipboard,
++    messages,
++    attention,
++    links,
++    userVars,
++    logs,
++    view,
++    dispose: () => {
++      session.kill();
++      client.dispose();
++    },
++  };
++}
++
++export async function until(cond: () => boolean, ms: number, what: string): Promise<void> {
++  const end = Date.now() + ms;
++  while (!cond()) {
++    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
++    await new Promise((r) => setTimeout(r, 20));
++  }
++}

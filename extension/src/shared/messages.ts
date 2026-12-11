@@ -19,6 +19,8 @@ export interface WebviewConfig {
   drawBoldTextInBrightColors: boolean;
   minimumContrastRatio: number;
   customGlyphs: boolean;
+  /** Draws a band behind the row the cursor is on (`codeGty.highlightCursorLine`). */
+  highlightCursorLine: boolean;
   wordSeparators: string;
   kittyKeyboard: boolean;
   /** Kitty graphics on (both engines keep images) or off (storage limit 0). */
@@ -49,6 +51,20 @@ export interface PersistedState {
   sessionId?: number;
 }
 
+/**
+ * One annotation on the wire. `fromBottom` counts rows above the last row of
+ * the screen (0: the bottom row), so it means the same in the mirror however
+ * much history the mirror has restored so far.
+ */
+export interface AnnotationItem {
+  id: number;
+  fromBottom: number;
+  col: number;
+  length: number;
+  text: string;
+  hidden: boolean;
+}
+
 export type HostToWebview =
   | { type: 'init'; config: WebviewConfig; restored: boolean }
   | { type: 'config'; config: WebviewConfig }
@@ -67,6 +83,14 @@ export type HostToWebview =
   | { type: 'copySelection' }
   | { type: 'find' }
   | { type: 'scrollToCommand'; direction: 'previous' | 'next' }
+  /**
+   * OSC 1337 AddAnnotation / AddHiddenAnnotation (PLAN-osc1337-osc50-control
+   * §5.6): annotations to add, and the ids of ones to drop (the host's cap).
+   * The mirror tracks its own positions, so scrolling, resizing and erasing
+   * need no message: only an annotation the host adds, or re-sends to a
+   * webview made for a running session, goes through here.
+   */
+  | { type: 'annotations'; add?: AnnotationItem[]; remove?: number[] }
   | { type: 'exit'; message: string }
   | { type: 'persist'; state: PersistedState };
 
@@ -74,8 +98,12 @@ export type WebviewToHost =
   | { type: 'ready' }
   /** Encoded input for the program. `binary`: one byte per char code (legacy mouse formats). */
   | { type: 'input'; data: string; binary?: boolean }
-  /** The size that fits, with the cell size in device pixels (for size reports and images). */
-  | { type: 'resize'; cols: number; rows: number; cellWidth: number; cellHeight: number }
+  /**
+   * The size that fits, with the cell size in device pixels (for size
+   * reports and images) and the page's devicePixelRatio (OSC 1337
+   * ReportCellSize; 1 when absent).
+   */
+  | { type: 'resize'; cols: number; rows: number; cellWidth: number; cellHeight: number; dpr?: number }
   | { type: 'ack'; bytes: number }
   | { type: 'copy'; text: string }
   /** Paste text (or the clipboard when absent); the host engine applies the program's paste modes. */
@@ -116,8 +144,9 @@ export function parseWebviewMessage(m: unknown): WebviewToHost | undefined {
     case 'input':
       return str(o.data) ? { type: 'input', data: o.data, binary: o.binary === true } : undefined;
     case 'resize':
+      if (o.dpr !== undefined && !(typeof o.dpr === 'number' && Number.isFinite(o.dpr) && o.dpr > 0 && o.dpr <= 16)) return undefined;
       return int(o.cols, 1, 2000) && int(o.rows, 1, 1000) && int(o.cellWidth, 1, 1000) && int(o.cellHeight, 1, 1000)
-        ? { type: 'resize', cols: o.cols, rows: o.rows, cellWidth: o.cellWidth, cellHeight: o.cellHeight }
+        ? { type: 'resize', cols: o.cols, rows: o.rows, cellWidth: o.cellWidth, cellHeight: o.cellHeight, ...(o.dpr === undefined ? {} : { dpr: o.dpr }) }
         : undefined;
     case 'ack':
       return int(o.bytes, 0, 0xffffffff) ? { type: 'ack', bytes: o.bytes } : undefined;

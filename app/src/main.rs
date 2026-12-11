@@ -20,13 +20,13 @@ mod clipboard;
 #[cfg(all(windows, target_env = "gnu"))]
 mod webview2_loader;
 
-use gty_sidecar::native::{boot, bridge, browser, sessions, Viewer};
+use gty_sidecar::native::{boot, bridge, browser, client, ctl, sessions, settings, Viewer};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::WindowBuilder;
+use tao::window::{UserAttentionType, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
 use wry::WebViewBuilder;
 
@@ -40,7 +40,22 @@ enum FromPage {
     Open { url: String },
     ClipboardWrite { text: String },
     ClipboardRead { id: u64 },
+    /// A settings profile file (PLAN-osc1337-osc50-control §6.2).
+    ReadText { id: u64, path: String },
+    /// `gty … --persist` (§4.3): sets one key of settings.json; no `value` removes it.
+    SettingsUpdate {
+        id: u64,
+        key: String,
+        #[serde(default)]
+        value: Option<serde_json::Value>,
+    },
+    /// A file a program offered (PLAN §5.5): saved to the Downloads folder under a name not yet there; `data` is base64.
+    SaveFile { id: u64, name: String, data: String },
+    /// A MAC made with the local secret (§9.1), checked here, where the secret is.
+    VerifyLocalMac { id: u64, message: String, mac: String },
     Notify { title: String, body: String },
+    /// The window asks for attention: `critical`, `informational`, or `none` to stop.
+    Attention { kind: String },
     Log { level: String, message: String },
     Quit,
     /// Browser mode only (sessions to end when the page is gone).
@@ -51,6 +66,10 @@ enum UserEvent {
     Page(FromPage),
     /// The clipboard's text, for the page's ClipboardRead `id`.
     ClipboardText { id: u64, text: String },
+    /// The reply to a page's ReadText `id`: `{ text }` or `{ error }`.
+    Reply { id: u64, value: serde_json::Value },
+    /// settings.json changed (§4.4): its contents now.
+    Settings(serde_json::Value),
 }
 
 fn main() {
@@ -75,6 +94,12 @@ fn main() {
             parent_console();
             std::process::exit(sessions::list_command())
         }
+        // `gty font|set|get|unset|profile|token`: changes the terminal this runs in
+        // (PLAN-osc1337-osc50-control §8), through the console it was started from.
+        Some(word) if ctl::is_word(word) => {
+            parent_console();
+            std::process::exit(ctl::main(&args))
+        }
         _ => {}
     }
     let attach = match sessions::attach_arg(&mut args) {
@@ -98,7 +123,7 @@ fn main() {
         }
     };
     if let Some(other) = args.first() {
-        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH] | --webview] | gty --list | gty --version  (unknown argument {other:?})");
+        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH] | --webview] | gty --list | gty --version | gty font|set|get|unset|profile|token ...  (unknown argument {other:?})");
         std::process::exit(2);
     }
     let in_browser = match viewer {
@@ -116,7 +141,8 @@ fn main() {
 }
 
 /// Windows: a GUI program has no console of its own, so the commands that
-/// only print write to the console gty was started from, if any.
+/// only print (and `gty font` and the other control words, which talk to the
+/// console) use the console gty was started from, if any.
 fn parent_console() {
     #[cfg(windows)]
     {
@@ -160,6 +186,8 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(windows, target_env = "gnu"))]
     webview2_loader::set_dir(prepared.unpacked.clone());
     let bridge = bridge::start(prepared.daemon.clone())?;
+    // Changes from now on reach the page (the boot data below has the file as it is now).
+    let watcher = settings::Watcher::new(boot::settings_file());
     let boot_data = boot::boot(&bridge.url, VERSION, &prepared.shell_integration, boot::Mode::WebView, attach);
     // JSON is valid JavaScript, so this cannot inject anything.
     let init = format!("window.__GTY_BOOT__ = {boot_data};");
@@ -177,6 +205,8 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
     let clipboard_proxy = proxy.clone();
+    let settings_proxy = proxy.clone();
+    watcher.spawn(move |v| settings_proxy.send_event(UserEvent::Settings(v)).is_ok())?;
     let window = WindowBuilder::new()
         .with_title("Ghostty")
         .with_inner_size(tao::dpi::LogicalSize::new(960.0, 600.0))
@@ -239,13 +269,49 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = proxy.send_event(UserEvent::ClipboardText { id, text });
                     });
                 }
+                FromPage::ReadText { id, path } => {
+                    // Off the event loop: the file may be on a slow mount.
+                    let proxy = clipboard_proxy.clone();
+                    std::thread::spawn(move || {
+                        let _ = proxy.send_event(UserEvent::Reply { id, value: boot::read_text_reply(&path) });
+                    });
+                }
+                FromPage::SettingsUpdate { id, key, value } => {
+                    let proxy = clipboard_proxy.clone();
+                    std::thread::spawn(move || {
+                        let _ = proxy.send_event(UserEvent::Reply { id, value: settings::update_reply(&boot::settings_file(), &key, value) });
+                    });
+                }
+                FromPage::SaveFile { id, name, data } => {
+                    // Off the event loop: up to 16 MB to decode and write.
+                    let proxy = clipboard_proxy.clone();
+                    std::thread::spawn(move || {
+                        let _ = proxy.send_event(UserEvent::Reply { id, value: boot::save_file_reply(&name, &data) });
+                    });
+                }
+                FromPage::VerifyLocalMac { id, message, mac } => {
+                    let value = settings::verify_reply(&client::default_dir(), &message, &mac);
+                    send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": value }));
+                }
                 FromPage::Notify { title, body } => boot::notify(&title, &body),
+                FromPage::Attention { kind } => match kind.as_str() {
+                    "critical" => window.request_user_attention(Some(UserAttentionType::Critical)),
+                    "informational" => window.request_user_attention(Some(UserAttentionType::Informational)),
+                    "none" => window.request_user_attention(None),
+                    _ => {}
+                },
                 FromPage::Log { level, message } => eprintln!("[gty {level}] {message}"),
                 FromPage::Quit => *control_flow = ControlFlow::Exit,
                 FromPage::Session {} => {}
             },
             Event::UserEvent(UserEvent::ClipboardText { id, text }) => {
                 send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": text }));
+            }
+            Event::UserEvent(UserEvent::Reply { id, value }) => {
+                send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": value }));
+            }
+            Event::UserEvent(UserEvent::Settings(settings)) => {
+                send(&webview, serde_json::json!({ "type": "settings", "settings": settings }));
             }
             _ => {}
         }

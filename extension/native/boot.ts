@@ -14,6 +14,8 @@ export interface Boot {
   /** The app's environment, for the shell's. */
   env: Record<string, string>;
   home: string;
+  /** This machine's hostname (OSC 1337 RemoteHost is compared with it). */
+  hostname?: string;
   /** The user's login shell. */
   shell: string;
   /** Where the app unpacked shell-integration/. */

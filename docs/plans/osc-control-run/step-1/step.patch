@@ -1,0 +1,1777 @@
+diff --git a/extension/src/core/control.ts b/extension/src/core/control.ts
+new file mode 100644
+index 0000000..ed6f606
+--- /dev/null
++++ b/extension/src/core/control.ts
+@@ -0,0 +1,517 @@
++// Terminal control: the settings a tab may change for itself, and the layers
++// they live in (PLAN-osc1337-osc50-control §4).
++//
++//   effective(key) = overrides[key] ?? profile[key] ?? settings(key)
++//
++// `overrides` are the tab's own changes (`gty set`, OSC 50, SetColors...);
++// `profile` is the tab's settings profile, resolved from a spec (§6.2).
++// `codeGty.colors` merges per colour across the layers. Everything here is
++// pure, with no `vscode` or Node imports, so both hosts share it.
++
++import { ANSI_KEYS, normalizeColor } from '../../term/theme';
++import { decodeBase64 } from '../shared/base64';
++import type { SettingsReader, SettingsSection } from './config';
++
++/** Settings by full key (`codeGty.fontSize`), as in settings.json. */
++export type Settings = Record<string, unknown>;
++
++/** The upper layers of a tab's settings (D1). */
++export interface SettingsLayers {
++  overrides?: Settings;
++  profile?: Settings;
++}
++
++/** A tab's active settings profile: its spec and what it resolved to. */
++export interface ActiveProfile {
++  spec: string;
++  values: Settings;
++}
++
++/** Error codes of the control channel (§7). */
++export type ControlError =
++  | 'unknownKey'
++  | 'notAllowed'
++  | 'badValue'
++  | 'denied'
++  | 'notTrusted'
++  | 'noPersist'
++  | 'badSettingsFile'
++  | 'profileNotFound'
++  | 'unsupportedSpec';
++
++export type Failure = { ok: false; error: ControlError; message: string };
++export type Result<T> = ({ ok: true } & T) | Failure;
++
++function fail(error: ControlError, message: string): Failure {
++  return { ok: false, error, message };
++}
++
++// ---- limits (shared with buildWebviewConfig, which clamps to them) ---------
++
++export const LIMITS = {
++  lineHeight: [1, 3],
++  letterSpacing: [-5, 20],
++  cursorWidth: [1, 10],
++  scrollback: [0, 1_000_000],
++  minimumContrastRatio: [1, 21],
++  /** OSC 50 `#+n`/`#-n` steps stay in this range (§5.7); a set must be in it too. */
++  fontSize: [6, 72],
++} as const satisfies Record<string, readonly [number, number]>;
++
++export function clamp(v: number, lo: number, hi: number): number {
++  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
++}
++
++/** A CSS font weight as VS Code's settings take it: `normal`, `bold`, or 100..900 in steps of 100 as a string. */
++export function isFontWeightString(v: unknown): v is string {
++  return typeof v === 'string' && /^(normal|bold|[1-9]00)$/.test(v);
++}
++
++// ---- the keys a tab may change (§4.2) ----------------------------------------
++
++export const COLORS_KEY = 'codeGty.colors';
++
++/** Colour names `codeGty.colors` takes (the documented ones). */
++export const COLOR_NAMES: readonly string[] = ['background', 'foreground', 'cursor', 'cursorAccent', 'selectionBackground', 'selectionForeground', ...ANSI_KEYS];
++
++type Check = (v: unknown) => string | undefined;
++
++export interface ControlKey {
++  /** The CLI's name. */
++  short: string;
++  /** The full settings key. */
++  key: string;
++  section: SettingsSection;
++  /** The key within its section. */
++  name: string;
++  /** Undefined when the value is valid, else why not. */
++  check: Check;
++}
++
++const range =
++  (lo: number, hi: number, integer = false): Check =>
++  (v) =>
++    typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi && (!integer || Number.isInteger(v))
++      ? undefined
++      : `must be ${integer ? 'an integer' : 'a number'} from ${lo} to ${hi}`;
++const limit = (k: keyof typeof LIMITS, integer = false) => range(LIMITS[k][0], LIMITS[k][1], integer);
++const boolean: Check = (v) => (typeof v === 'boolean' ? undefined : 'must be true or false');
++const oneOf =
++  (...values: string[]): Check =>
++  (v) =>
++    typeof v === 'string' && values.includes(v) ? undefined : `must be one of ${values.join(', ')}`;
++const orNull =
++  (c: Check): Check =>
++  (v) =>
++    v === null ? undefined : c(v);
++const fontWeight: Check = (v) =>
++  isFontWeightString(v) || (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 1000) ? undefined : 'must be normal, bold, or a weight from 1 to 1000';
++const MAX_FONT_FAMILY = 1024;
++const fontFamily: Check = (v) =>
++  typeof v === 'string' && v.length <= MAX_FONT_FAMILY && !/[\u0000-\u001f\u007f]/.test(v) ? undefined : `must be a font family list of up to ${MAX_FONT_FAMILY} characters`;
++const MAX_COLOR = 64;
++
++/** One colour value: `#rgb`, `#rrggbb`, `#rrggbbaa` or `rgb()`/`rgba()`, as the page reads `codeGty.colors`. */
++export function checkColor(v: unknown): string | undefined {
++  return typeof v === 'string' && v.length <= MAX_COLOR && normalizeColor(v) ? undefined : 'must be a colour such as #rrggbb';
++}
++
++const colors: Check = (v) => {
++  if (!isPlainObject(v)) return 'must be an object of colours';
++  for (const [k, c] of Object.entries(v)) {
++    if (!COLOR_NAMES.includes(k)) return `has an unknown colour ${JSON.stringify(k)}`;
++    const why = checkColor(c);
++    if (why) return `${k} ${why}`;
++  }
++  return undefined;
++};
++
++function key(short: string, section: SettingsSection, name: string, check: Check): ControlKey {
++  return { short, key: `${section}.${name}`, section, name, check };
++}
++
++const T = 'terminal.integrated';
++export const CONTROL_KEYS: readonly ControlKey[] = [
++  key('font', 'codeGty', 'fontFamily', orNull(fontFamily)),
++  key('size', 'codeGty', 'fontSize', orNull(limit('fontSize'))),
++  key('lineHeight', T, 'lineHeight', limit('lineHeight')),
++  key('letterSpacing', T, 'letterSpacing', limit('letterSpacing')),
++  key('fontWeight', T, 'fontWeight', fontWeight),
++  key('fontWeightBold', T, 'fontWeightBold', fontWeight),
++  key('cursorStyle', T, 'cursorStyle', oneOf('block', 'line', 'underline')),
++  key('cursorBlinking', T, 'cursorBlinking', boolean),
++  key('cursorWidth', T, 'cursorWidth', limit('cursorWidth', true)),
++  key('drawBoldTextInBrightColors', T, 'drawBoldTextInBrightColors', boolean),
++  key('minimumContrastRatio', T, 'minimumContrastRatio', limit('minimumContrastRatio')),
++  key('customGlyphs', T, 'customGlyphs', boolean),
++  key('scrollback', T, 'scrollback', limit('scrollback', true)),
++  key('colors', 'codeGty', 'colors', colors),
++  key('highlightCursorLine', 'codeGty', 'highlightCursorLine', boolean),
++  key('bell', T, 'enableBell', boolean),
++];
++
++const byShort = new Map(CONTROL_KEYS.map((k) => [k.short, k]));
++const byKey = new Map(CONTROL_KEYS.map((k) => [k.key, k]));
++
++/** A settings key the tab may change, by full key. */
++export function controlKey(fullKey: string): ControlKey | undefined {
++  return byKey.get(fullKey);
++}
++
++export interface KeyRef {
++  key: ControlKey;
++  /** For `colors.<name>`: the one colour. */
++  color?: string;
++}
++
++/** Namespaces of real settings: a key there that is not in the list is refused, not unknown. */
++const SETTINGS_NAMESPACES = ['codeGty.', 'terminal.integrated.', 'editor.', 'gty.'];
++
++/**
++ * Resolves a CLI key: a short name (`size`), a full key
++ * (`codeGty.fontSize`), or one colour (`colors.background`,
++ * `codeGty.colors.background`).
++ */
++export function lookupKey(name: string): Result<KeyRef> {
++  const k = byShort.get(name) ?? byKey.get(name);
++  if (k) return { ok: true, key: k };
++  const m = /^(?:codeGty\.)?colors\.(.+)$/.exec(name);
++  if (m) {
++    if (COLOR_NAMES.includes(m[1])) return { ok: true, key: byKey.get(COLORS_KEY)!, color: m[1] };
++    return fail('unknownKey', `unknown colour ${JSON.stringify(m[1])}; colours: ${COLOR_NAMES.join(', ')}`);
++  }
++  if (SETTINGS_NAMESPACES.some((p) => name.startsWith(p))) return fail('notAllowed', `${name} cannot be changed from the terminal`);
++  return fail('unknownKey', `unknown key ${JSON.stringify(name)}`);
++}
++
++/** Checks a value for a key (or one colour of `colors`). */
++export function checkValue(ref: KeyRef, value: unknown): Result<{ value: unknown }> {
++  const why = ref.color !== undefined ? checkColor(value) : ref.key.check(value);
++  if (why) return fail('badValue', `${ref.color !== undefined ? `colors.${ref.color}` : ref.key.short} ${why}`);
++  return { ok: true, value: isPlainObject(value) ? { ...value } : value };
++}
++
++// ---- overrides ----------------------------------------------------------------
++
++/** The overrides with `name` set to `value` (a new object), or why not. */
++export function setOverride(overrides: Settings, name: string, value: unknown): Result<{ overrides: Settings }> {
++  const ref = lookupKey(name);
++  if (!ref.ok) return ref;
++  const checked = checkValue(ref, value);
++  if (!checked.ok) return checked;
++  const next = { ...overrides };
++  if (ref.color !== undefined) next[COLORS_KEY] = { ...colorMap(overrides[COLORS_KEY]), [ref.color]: checked.value };
++  else next[ref.key.key] = checked.value;
++  return { ok: true, overrides: next };
++}
++
++/** The overrides without `name` (one colour, or a whole key). */
++export function unsetOverride(overrides: Settings, name: string): Result<{ overrides: Settings }> {
++  const ref = lookupKey(name);
++  if (!ref.ok) return ref;
++  const next = { ...overrides };
++  if (ref.color !== undefined) {
++    const c = { ...colorMap(overrides[COLORS_KEY]) };
++    delete c[ref.color];
++    if (Object.keys(c).length) next[COLORS_KEY] = c;
++    else delete next[COLORS_KEY];
++  } else {
++    delete next[ref.key.key];
++  }
++  return { ok: true, overrides: next };
++}
++
++/**
++ * The overrides left after switching to a profile with these values: the
++ * profile's own keys win, so their overrides go; `codeGty.colors` goes per
++ * colour. Overrides for keys the profile does not set stay (§4.1).
++ */
++export function overridesAfterProfileSwitch(overrides: Settings, profile: Settings): Settings {
++  const next = { ...overrides };
++  for (const k of Object.keys(profile)) {
++    if (k !== COLORS_KEY) {
++      delete next[k];
++      continue;
++    }
++    const c = { ...colorMap(next[COLORS_KEY]) };
++    for (const name of Object.keys(colorMap(profile[k]))) delete c[name];
++    if (Object.keys(c).length) next[COLORS_KEY] = c;
++    else delete next[COLORS_KEY];
++  }
++  return next;
++}
++
++// ---- layers -------------------------------------------------------------------
++
++/**
++ * A reader that looks in the overrides, then the profile, then the settings.
++ * `codeGty.colors` is merged per colour. Without layers, `read` itself.
++ */
++export function layeredReader(read: SettingsReader, layers?: SettingsLayers): SettingsReader {
++  const o = layers?.overrides;
++  const p = layers?.profile;
++  if (isEmpty(o) && isEmpty(p)) return read;
++  return (section, name) => {
++    const full = `${section}.${name}`;
++    if (full === COLORS_KEY) {
++      const base = read(section, name);
++      if (!has(o, full) && !has(p, full)) return base;
++      return { ...colorMap(base), ...colorMap(p?.[full]), ...colorMap(o?.[full]) };
++    }
++    if (has(o, full)) return o![full];
++    if (has(p, full)) return p![full];
++    return read(section, name);
++  };
++}
++
++/** The layer a key's effective value comes from. */
++export function layerOf(layers: SettingsLayers, fullKey: string): 'override' | 'profile' | 'settings' {
++  return has(layers.overrides, fullKey) ? 'override' : has(layers.profile, fullKey) ? 'profile' : 'settings';
++}
++
++// ---- profiles -----------------------------------------------------------------
++
++/**
++ * The values a profile object applies: only the keys in §4.2 with valid
++ * values (colours one by one). `ignored` names the rest, for the reply.
++ */
++export function profileValues(obj: unknown): { values: Settings; ignored: string[] } {
++  const values: Settings = {};
++  const ignored: string[] = [];
++  if (!isPlainObject(obj)) return { values, ignored };
++  for (const [k, v] of Object.entries(obj)) {
++    const ck = byKey.get(k);
++    if (!ck) {
++      ignored.push(k);
++    } else if (k === COLORS_KEY) {
++      if (!isPlainObject(v)) {
++        ignored.push(k);
++        continue;
++      }
++      const c: Record<string, string> = {};
++      for (const [name, value] of Object.entries(v)) {
++        if (COLOR_NAMES.includes(name) && !checkColor(value)) c[name] = value as string;
++        else ignored.push(`${k}.${name}`);
++      }
++      if (Object.keys(c).length) values[k] = c;
++    } else if (ck.check(v)) {
++      ignored.push(k);
++    } else {
++      values[k] = v;
++    }
++  }
++  return { values, ignored };
++}
++
++/** A profile kept in a checkpoint, checked again on the way back in. */
++export function restoreProfile(raw: unknown): ActiveProfile | undefined {
++  if (!isPlainObject(raw) || typeof raw.spec !== 'string' || !raw.spec) return undefined;
++  return { spec: raw.spec, values: profileValues(raw.values).values };
++}
++
++export type ProfileSpec =
++  | { kind: 'none' }
++  | { kind: 'name'; name: string }
++  | { kind: 'path'; path: string }
++  | { kind: 'pointer'; path: string; pointer: string[] }
++  | { kind: 'inline'; text: string }
++  | Failure;
++
++/** Largest profile file or inline profile (§6.2). */
++export const MAX_PROFILE_BYTES = 1024 * 1024;
++
++/**
++ * Parses a profile spec (§6.2): empty, a name, or `PREFIX:rest` where the
++ * prefix is `^[A-Z][A-Z0-9_]*`. Does not read anything.
++ */
++export function parseProfileSpec(spec: string): ProfileSpec {
++  if (spec === '') return { kind: 'none' };
++  const m = /^([A-Z][A-Z0-9_]*):/.exec(spec);
++  if (!m) return { kind: 'name', name: spec };
++  const rest = spec.slice(m[0].length);
++  switch (m[1]) {
++    case 'NAME':
++      return { kind: 'name', name: rest };
++    case 'SETTINGS_PATH':
++      return isAbsolutePath(rest) ? { kind: 'path', path: rest } : fail('badValue', `SETTINGS_PATH needs an absolute path, not ${JSON.stringify(rest)}`);
++    case 'SETTINGS_PTR': {
++      // Split at the last ':' so Windows drive letters stay in the path.
++      const at = rest.lastIndexOf(':');
++      if (at < 0) return fail('badValue', 'SETTINGS_PTR needs <path>:<pointer>');
++      const path = rest.slice(0, at);
++      const pointer = parsePointer(rest.slice(at + 1).replace(/%3A/gi, ':'));
++      if (!isAbsolutePath(path)) return fail('badValue', `SETTINGS_PTR needs an absolute path, not ${JSON.stringify(path)}`);
++      if (!pointer) return fail('badValue', `${JSON.stringify(rest.slice(at + 1))} is not a JSON Pointer (it starts with / and escapes ~ as ~0, / as ~1, : as %3A)`);
++      return { kind: 'pointer', path, pointer };
++    }
++    case 'SETTINGS_INLINE': {
++      const bytes = decodeBase64(rest);
++      if (bytes.length > MAX_PROFILE_BYTES) return fail('badValue', 'SETTINGS_INLINE is larger than 1 MiB');
++      try {
++        return { kind: 'inline', text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
++      } catch {
++        return fail('badValue', 'SETTINGS_INLINE is not base64 of UTF-8 text');
++      }
++    }
++    default:
++      return fail('unsupportedSpec', `profile spec prefix ${m[1]}: is not supported`);
++  }
++}
++
++/** An absolute path on any OS: `/…`, `C:\…` or `C:/…`, or a UNC path `\\server\share…`. */
++export function isAbsolutePath(p: string): boolean {
++  return p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\/.test(p);
++}
++
++export interface ProfileSources {
++  /** `codeGty.settingsProfiles`. */
++  profiles: unknown;
++  /** Reads a file on the terminal's machine. Without it, file specs fail. */
++  readText?(path: string): Promise<string>;
++}
++
++export type ProfileResult = Result<{ spec: string; values: Settings; ignored: string[] }>;
++
++/** Resolves a spec to the settings it applies. An empty spec resolves to no values. */
++export async function resolveProfileSpec(spec: string, sources: ProfileSources): Promise<ProfileResult> {
++  const parsed = parseProfileSpec(spec);
++  if ('ok' in parsed) return parsed;
++  const done = (obj: unknown): ProfileResult => ({ ok: true, spec, ...profileValues(obj) });
++  switch (parsed.kind) {
++    case 'none':
++      return { ok: true, spec, values: {}, ignored: [] };
++    case 'name': {
++      const all = sources.profiles;
++      if (!isPlainObject(all) || !Object.prototype.hasOwnProperty.call(all, parsed.name) || !isPlainObject(all[parsed.name])) {
++        return fail('profileNotFound', `no settings profile named ${JSON.stringify(parsed.name)} in codeGty.settingsProfiles`);
++      }
++      return done(all[parsed.name]);
++    }
++    case 'inline': {
++      let obj: unknown;
++      try {
++        obj = parseJsonc(parsed.text);
++      } catch (e) {
++        return fail('badValue', `SETTINGS_INLINE is not JSON: ${(e as Error).message}`);
++      }
++      return isPlainObject(obj) ? done(obj) : fail('badValue', 'SETTINGS_INLINE is not a JSON object');
++    }
++    case 'path':
++    case 'pointer': {
++      if (!sources.readText) return fail('badSettingsFile', 'settings files cannot be read here');
++      let text: string;
++      try {
++        text = await sources.readText(parsed.path);
++      } catch (e) {
++        return fail('badSettingsFile', `cannot read ${parsed.path}: ${(e as Error).message}`);
++      }
++      if (text.length > MAX_PROFILE_BYTES) return fail('badSettingsFile', `${parsed.path} is larger than 1 MiB`);
++      let doc: unknown;
++      try {
++        doc = parseJsonc(text);
++      } catch (e) {
++        return fail('badSettingsFile', `${parsed.path} is not JSON: ${(e as Error).message}`);
++      }
++      const obj = parsed.kind === 'pointer' ? resolvePointer(doc, parsed.pointer) : doc;
++      if (obj === undefined) return fail('badSettingsFile', `nothing at that pointer in ${parsed.path}`);
++      return isPlainObject(obj) ? done(obj) : fail('badSettingsFile', `not a JSON object${parsed.kind === 'pointer' ? ' at that pointer' : ''} in ${parsed.path}`);
++    }
++  }
++}
++
++// ---- JSON Pointer (RFC 6901) --------------------------------------------------
++
++/** A pointer's reference tokens, or undefined if it is not a pointer. `''` is the whole document. */
++export function parsePointer(pointer: string): string[] | undefined {
++  if (pointer === '') return [];
++  if (!pointer.startsWith('/')) return undefined;
++  const tokens = pointer.slice(1).split('/');
++  if (tokens.some((t) => /~(?![01])/.test(t))) return undefined;
++  return tokens.map((t) => t.replace(/~1/g, '/').replace(/~0/g, '~'));
++}
++
++/** The value at a pointer, or undefined when there is none. */
++export function resolvePointer(doc: unknown, tokens: string[]): unknown {
++  let cur = doc;
++  for (const t of tokens) {
++    if (Array.isArray(cur)) {
++      if (!/^(0|[1-9][0-9]*)$/.test(t) || Number(t) >= cur.length) return undefined;
++      cur = cur[Number(t)];
++    } else if (isPlainObject(cur) && Object.prototype.hasOwnProperty.call(cur, t)) {
++      cur = cur[t];
++    } else {
++      return undefined;
++    }
++  }
++  return cur;
++}
++
++// ---- JSONC --------------------------------------------------------------------
++
++/**
++ * Parses JSON with comments (`//`, `/* *\/`) and trailing commas, as VS Code
++ * reads settings.json. Throws a SyntaxError like JSON.parse; positions in
++ * its message match the original text.
++ */
++export function parseJsonc(text: string): unknown {
++  let out = '';
++  let i = 0;
++  const n = text.length;
++  /** Index in `out` of a comma after a value, followed so far only by whitespace and comments. */
++  let comma = -1;
++  /** The last character emitted that is not whitespace (strings count as '"'). */
++  let prev = '';
++  if (text.charCodeAt(0) === 0xfeff) {
++    out = ' ';
++    i = 1;
++  }
++  while (i < n) {
++    const c = text[i];
++    if (c === '"') {
++      let j = i + 1;
++      while (j < n && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
++      out += text.slice(i, j + 1);
++      i = j + 1;
++      comma = -1;
++      prev = '"';
++    } else if (c === '/' && text[i + 1] === '/') {
++      const nl = text.indexOf('\n', i);
++      const end = nl < 0 ? n : nl;
++      out += ' '.repeat(end - i);
++      i = end;
++    } else if (c === '/' && text[i + 1] === '*') {
++      const close = text.indexOf('*/', i + 2);
++      if (close < 0) throw new SyntaxError(`Unterminated comment at position ${i}`);
++      out += text.slice(i, close + 2).replace(/[^\n]/g, ' ');
++      i = close + 2;
++    } else {
++      if ((c === '}' || c === ']') && comma >= 0) out = `${out.slice(0, comma)} ${out.slice(comma + 1)}`;
++      if (!/\s/.test(c)) {
++        // Only a comma after a value can be trailing: `[,]` and `,,` stay errors.
++        comma = c === ',' && prev !== '' && !'[{,:'.includes(prev) ? out.length : -1;
++        prev = c;
++      }
++      out += c;
++      i++;
++    }
++  }
++  return JSON.parse(out);
++}
++
++// ---- helpers ------------------------------------------------------------------
++
++export function isPlainObject(v: unknown): v is Record<string, unknown> {
++  return typeof v === 'object' && v !== null && !Array.isArray(v);
++}
++
++function has(o: Settings | undefined, k: string): boolean {
++  return !!o && Object.prototype.hasOwnProperty.call(o, k);
++}
++
++function isEmpty(o: Settings | undefined): boolean {
++  return !o || Object.keys(o).length === 0;
++}
++
++function colorMap(v: unknown): Record<string, unknown> {
++  return isPlainObject(v) ? v : {};
++}
+diff --git a/extension/test/unit/control.test.ts b/extension/test/unit/control.test.ts
+new file mode 100644
+index 0000000..cc85a83
+--- /dev/null
++++ b/extension/test/unit/control.test.ts
+@@ -0,0 +1,396 @@
++// Terminal control (PLAN-osc1337-osc50-control §4, §6.2): the keys a tab may
++// change, the settings layers, profile specs, JSON Pointer and JSONC.
++
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { buildWebviewConfig, SettingsReader } from '../../src/core/config';
++import {
++  checkValue,
++  CONTROL_KEYS,
++  isAbsolutePath,
++  layerOf,
++  lookupKey,
++  overridesAfterProfileSwitch,
++  parseJsonc,
++  parsePointer,
++  parseProfileSpec,
++  profileValues,
++  resolvePointer,
++  resolveProfileSpec,
++  restoreProfile,
++  setOverride,
++  Settings,
++  unsetOverride,
++} from '../../src/core/control';
++
++const b64 = (s: string) => Buffer.from(s).toString('base64');
++
++function reader(settings: Settings): SettingsReader {
++  return (section, key) => settings[`${section}.${key}`];
++}
++
++const SETTINGS: Settings = {
++  'codeGty.fontSize': 14,
++  'terminal.integrated.lineHeight': 1.1,
++  'terminal.integrated.cursorStyle': 'line',
++  'codeGty.colors': { background: '#000000', foreground: '#ffffff', red: '#ff0000' },
++  'codeGty.osc52': 'write',
++};
++
++test('the key list has the §4.2 keys and short names', () => {
++  assert.deepEqual(
++    CONTROL_KEYS.map((k) => `${k.short}=${k.key}`),
++    [
++      'font=codeGty.fontFamily',
++      'size=codeGty.fontSize',
++      'lineHeight=terminal.integrated.lineHeight',
++      'letterSpacing=terminal.integrated.letterSpacing',
++      'fontWeight=terminal.integrated.fontWeight',
++      'fontWeightBold=terminal.integrated.fontWeightBold',
++      'cursorStyle=terminal.integrated.cursorStyle',
++      'cursorBlinking=terminal.integrated.cursorBlinking',
++      'cursorWidth=terminal.integrated.cursorWidth',
++      'drawBoldTextInBrightColors=terminal.integrated.drawBoldTextInBrightColors',
++      'minimumContrastRatio=terminal.integrated.minimumContrastRatio',
++      'customGlyphs=terminal.integrated.customGlyphs',
++      'scrollback=terminal.integrated.scrollback',
++      'colors=codeGty.colors',
++      'highlightCursorLine=codeGty.highlightCursorLine',
++      'bell=terminal.integrated.enableBell',
++    ],
++  );
++});
++
++test('keys resolve by short name, full key or colour; everything else is refused', () => {
++  const k = (name: string) => {
++    const r = lookupKey(name);
++    return r.ok ? `${r.key.key}${r.color ? `#${r.color}` : ''}` : r.error;
++  };
++  assert.equal(k('size'), 'codeGty.fontSize');
++  assert.equal(k('codeGty.fontSize'), 'codeGty.fontSize');
++  assert.equal(k('bell'), 'terminal.integrated.enableBell');
++  assert.equal(k('terminal.integrated.enableBell'), 'terminal.integrated.enableBell');
++  assert.equal(k('colors'), 'codeGty.colors');
++  assert.equal(k('colors.background'), 'codeGty.colors#background');
++  assert.equal(k('codeGty.colors.brightWhite'), 'codeGty.colors#brightWhite');
++  assert.equal(k('colors.nope'), 'unknownKey');
++  for (const refused of ['codeGty.osc52', 'codeGty.notifications', 'codeGty.env', 'codeGty.term', 'codeGty.sidecarPath', 'codeGty.passThroughKeys', 'gty.viewer', 'gty.browser', 'terminal.integrated.shell.linux', 'terminal.integrated.profiles.linux', 'codeGty.settingsProfile', 'codeGty.settingsProfiles', 'terminal.integrated.fontSize', 'editor.fontSize']) {
++    assert.equal(k(refused), 'notAllowed', refused);
++  }
++  assert.equal(k('whatever'), 'unknownKey');
++  assert.equal(k('env'), 'unknownKey');
++});
++
++test('values are checked against the same limits buildWebviewConfig clamps to', () => {
++  const ok = (name: string, v: unknown) => {
++    const ref = lookupKey(name);
++    assert.ok(ref.ok);
++    return checkValue(ref, v).ok;
++  };
++  assert.ok(ok('lineHeight', 1) && ok('lineHeight', 3) && !ok('lineHeight', 3.01) && !ok('lineHeight', 0.9) && !ok('lineHeight', '1.2'));
++  assert.ok(ok('letterSpacing', -5) && ok('letterSpacing', 20) && !ok('letterSpacing', 21));
++  assert.ok(ok('cursorWidth', 10) && !ok('cursorWidth', 11) && !ok('cursorWidth', 1.5));
++  assert.ok(ok('scrollback', 0) && ok('scrollback', 1_000_000) && !ok('scrollback', 1_000_001) && !ok('scrollback', 10.5));
++  assert.ok(ok('minimumContrastRatio', 1) && ok('minimumContrastRatio', 21) && !ok('minimumContrastRatio', 22));
++  assert.ok(ok('size', 6) && ok('size', 72) && ok('size', 13.5) && ok('size', null) && !ok('size', 5) && !ok('size', 73) && !ok('size', NaN) && !ok('size', '14'));
++  assert.ok(ok('font', "'JetBrainsMono Nerd Font Mono', monospace") && ok('font', '') && ok('font', null) && !ok('font', 'a\nb') && !ok('font', 3) && !ok('font', 'x'.repeat(1025)));
++  assert.ok(ok('fontWeight', 'normal') && ok('fontWeight', 'bold') && ok('fontWeight', '700') && ok('fontWeight', 350) && !ok('fontWeight', 'heavy') && !ok('fontWeight', 1001));
++  assert.ok(ok('cursorStyle', 'block') && ok('cursorStyle', 'line') && ok('cursorStyle', 'underline') && !ok('cursorStyle', 'bar'));
++  for (const b of ['cursorBlinking', 'drawBoldTextInBrightColors', 'customGlyphs', 'highlightCursorLine', 'bell']) assert.ok(ok(b, true) && ok(b, false) && !ok(b, 'true') && !ok(b, 1), b);
++  assert.ok(ok('colors', { background: '#123', red: 'rgb(1, 2, 3)', selectionBackground: '#11223380' }));
++  assert.ok(!ok('colors', { background: 'blue' }) && !ok('colors', { nope: '#000' }) && !ok('colors', '#000') && !ok('colors', ['#000']));
++  assert.ok(ok('colors.background', '#abcdef') && !ok('colors.background', 'red') && !ok('colors.background', 1));
++  const r = checkValue({ key: CONTROL_KEYS.find((k) => k.short === 'lineHeight')! }, 9);
++  assert.equal(r.ok, false);
++  assert.ok(!r.ok && r.error === 'badValue' && /from 1 to 3/.test(r.message));
++});
++
++test('overrides: set and unset, whole keys and single colours', () => {
++  let o: Settings = {};
++  const set = (name: string, v: unknown) => {
++    const r = setOverride(o, name, v);
++    assert.ok(r.ok, JSON.stringify(r));
++    o = r.overrides;
++  };
++  set('size', 20);
++  set('codeGty.fontFamily', 'Menlo');
++  set('colors.background', '#111111');
++  set('colors.foreground', '#eeeeee');
++  assert.deepEqual(o, { 'codeGty.fontSize': 20, 'codeGty.fontFamily': 'Menlo', 'codeGty.colors': { background: '#111111', foreground: '#eeeeee' } });
++  const bad = setOverride(o, 'osc52', 'readWrite');
++  assert.equal(bad.ok, false);
++  assert.ok(!bad.ok && bad.error === 'unknownKey');
++  const refused = setOverride(o, 'codeGty.osc52', 'readWrite');
++  assert.ok(!refused.ok && refused.error === 'notAllowed');
++  const badValue = setOverride(o, 'size', 1000);
++  assert.ok(!badValue.ok && badValue.error === 'badValue');
++  let r = unsetOverride(o, 'colors.background');
++  assert.ok(r.ok);
++  assert.deepEqual(r.overrides['codeGty.colors'], { foreground: '#eeeeee' });
++  r = unsetOverride(r.overrides, 'colors.foreground');
++  assert.ok(r.ok);
++  assert.equal('codeGty.colors' in r.overrides, false);
++  r = unsetOverride(r.overrides, 'font');
++  assert.ok(r.ok);
++  assert.deepEqual(r.overrides, { 'codeGty.fontSize': 20 });
++  // Setting the whole colours object replaces the tab's colour overrides.
++  set('colors', { red: '#ff1111' });
++  assert.deepEqual(o['codeGty.colors'], { red: '#ff1111' });
++});
++
++test('layers: overrides, then profile, then settings', () => {
++  const read = reader(SETTINGS);
++  const profile: Settings = { 'codeGty.fontSize': 22, 'terminal.integrated.lineHeight': 1.2 };
++  const overrides: Settings = { 'codeGty.fontSize': 30 };
++  const base = buildWebviewConfig(read, 'linux');
++  assert.equal(base.fontSize, 14);
++  assert.equal(base.lineHeight, 1.1);
++  // No layers, or empty ones: exactly the settings.
++  assert.deepEqual(buildWebviewConfig(read, 'linux', {}), base);
++  assert.deepEqual(buildWebviewConfig(read, 'linux', { overrides: {}, profile: {} }), base);
++  const withProfile = buildWebviewConfig(read, 'linux', { profile });
++  assert.equal(withProfile.fontSize, 22);
++  assert.equal(withProfile.lineHeight, 1.2);
++  const both = buildWebviewConfig(read, 'linux', { profile, overrides });
++  assert.equal(both.fontSize, 30);
++  assert.equal(both.lineHeight, 1.2);
++  assert.equal(both.cursorStyle, 'bar');
++  assert.equal(layerOf({ profile, overrides }, 'codeGty.fontSize'), 'override');
++  assert.equal(layerOf({ profile, overrides }, 'terminal.integrated.lineHeight'), 'profile');
++  assert.equal(layerOf({ profile, overrides }, 'terminal.integrated.cursorStyle'), 'settings');
++  // The page's clamps still apply to every layer.
++  assert.equal(buildWebviewConfig(read, 'linux', { overrides: { 'terminal.integrated.scrollback': 5_000_000 } }).scrollback, 1_000_000);
++  // A null font in a layer means what a null codeGty.fontFamily in settings means.
++  const vsFont = reader({ ...SETTINGS, 'terminal.integrated.fontFamily': 'Menlo' });
++  const nullInSettings = buildWebviewConfig(reader({ ...SETTINGS, 'terminal.integrated.fontFamily': 'Menlo', 'codeGty.fontFamily': null }), 'linux');
++  assert.equal(buildWebviewConfig(vsFont, 'linux', { overrides: { 'codeGty.fontFamily': null } }).fontFamily, nullInSettings.fontFamily);
++  assert.equal(buildWebviewConfig(vsFont, 'linux', { overrides: { 'codeGty.fontFamily': 'Fira Code' } }).fontFamily, 'Fira Code');
++  // Other settings are untouched by the layers.
++  assert.equal(both.wordSeparators, base.wordSeparators);
++});
++
++test('codeGty.colors merges per colour across the layers', () => {
++  const read = reader(SETTINGS);
++  const cfg = buildWebviewConfig(read, 'linux', {
++    profile: { 'codeGty.colors': { background: '#fdfdfd', foreground: '#222222' } },
++    overrides: { 'codeGty.colors': { foreground: '#333333', selectionBackground: '#444444' } },
++  });
++  assert.deepEqual(cfg.colors, { background: '#fdfdfd', foreground: '#333333', red: '#ff0000', selectionBackground: '#444444' });
++  // Only an override: settings colours stay.
++  assert.deepEqual(buildWebviewConfig(read, 'linux', { overrides: { 'codeGty.colors': { red: '#aa0000' } } }).colors, { background: '#000000', foreground: '#ffffff', red: '#aa0000' });
++  // No colour layers: the settings object itself.
++  assert.deepEqual(buildWebviewConfig(read, 'linux', { overrides: { 'codeGty.fontSize': 20 } }).colors, SETTINGS['codeGty.colors']);
++  // No colours in settings at all.
++  assert.deepEqual(buildWebviewConfig(reader({}), 'linux', { profile: { 'codeGty.colors': { cursor: '#00ff00' } } }).colors, { cursor: '#00ff00' });
++});
++
++test('a profile switch removes only the overrides for keys the profile sets', () => {
++  const overrides: Settings = {
++    'codeGty.fontSize': 30,
++    'terminal.integrated.letterSpacing': 2,
++    'codeGty.colors': { background: '#101010', selectionBackground: '#202020' },
++  };
++  const presenter: Settings = { 'codeGty.fontSize': 22, 'terminal.integrated.lineHeight': 1.2 };
++  assert.deepEqual(overridesAfterProfileSwitch(overrides, presenter), {
++    'terminal.integrated.letterSpacing': 2,
++    'codeGty.colors': { background: '#101010', selectionBackground: '#202020' },
++  });
++  // Per colour: the profile's background removes that override, not selectionBackground.
++  const light: Settings = { 'codeGty.colors': { background: '#fdfdfd', foreground: '#222222' } };
++  assert.deepEqual(overridesAfterProfileSwitch(overrides, light), {
++    'codeGty.fontSize': 30,
++    'terminal.integrated.letterSpacing': 2,
++    'codeGty.colors': { selectionBackground: '#202020' },
++  });
++  // All colour overrides covered: the key goes.
++  assert.deepEqual(overridesAfterProfileSwitch({ 'codeGty.colors': { background: '#101010' } }, light), {});
++  // `gty profile --clear` sets no keys, so removes no overrides.
++  assert.deepEqual(overridesAfterProfileSwitch(overrides, {}), overrides);
++  // The input is not changed.
++  assert.equal(overrides['codeGty.fontSize'], 30);
++});
++
++test('profiles apply only §4.2 keys with valid values and name the rest', () => {
++  const { values, ignored } = profileValues({
++    'codeGty.fontSize': 22,
++    'terminal.integrated.lineHeight': 9,
++    'codeGty.colors': { background: '#fdfdfd', nope: '#000000', foreground: 'pink' },
++    'codeGty.env': { X: '1' },
++    'gty.browser': 'firefox',
++    'terminal.integrated.shell.linux': '/bin/sh',
++    size: 30,
++  });
++  assert.deepEqual(values, { 'codeGty.fontSize': 22, 'codeGty.colors': { background: '#fdfdfd' } });
++  assert.deepEqual(ignored, ['terminal.integrated.lineHeight', 'codeGty.colors.nope', 'codeGty.colors.foreground', 'codeGty.env', 'gty.browser', 'terminal.integrated.shell.linux', 'size']);
++  assert.deepEqual(profileValues('nope'), { values: {}, ignored: [] });
++  assert.deepEqual(profileValues(['x']), { values: {}, ignored: [] });
++  assert.deepEqual(restoreProfile({ spec: 'P', values: { 'codeGty.fontSize': 22, 'codeGty.env': {} } }), { spec: 'P', values: { 'codeGty.fontSize': 22 } });
++  assert.equal(restoreProfile({ spec: '', values: {} }), undefined);
++  assert.equal(restoreProfile(null), undefined);
++});
++
++test('profile specs: every form of §6.2', () => {
++  const p = parseProfileSpec;
++  assert.deepEqual(p(''), { kind: 'none' });
++  assert.deepEqual(p('Presenter'), { kind: 'name', name: 'Presenter' });
++  assert.deepEqual(p('My profile: dark'), { kind: 'name', name: 'My profile: dark' });
++  assert.deepEqual(p('lower:case'), { kind: 'name', name: 'lower:case' });
++  assert.deepEqual(p('Mixed:x'), { kind: 'name', name: 'Mixed:x' });
++  assert.deepEqual(p('NAME:SETTINGS_PATH:x'), { kind: 'name', name: 'SETTINGS_PATH:x' });
++  assert.deepEqual(p('NAME:'), { kind: 'name', name: '' });
++  assert.deepEqual(p('SETTINGS_PATH:/home/me/work.json'), { kind: 'path', path: '/home/me/work.json' });
++  assert.deepEqual(p('SETTINGS_PATH:C:\\Users\\me\\work.json'), { kind: 'path', path: 'C:\\Users\\me\\work.json' });
++  assert.deepEqual(p('SETTINGS_PATH:C:/Users/me/work.json'), { kind: 'path', path: 'C:/Users/me/work.json' });
++  assert.deepEqual(p('SETTINGS_PATH:\\\\server\\share\\work.json'), { kind: 'path', path: '\\\\server\\share\\work.json' });
++  for (const rel of ['SETTINGS_PATH:work.json', 'SETTINGS_PATH:./work.json', 'SETTINGS_PATH:~/work.json', 'SETTINGS_PATH:', 'SETTINGS_PATH:C:work.json']) {
++    const r = p(rel);
++    assert.ok('ok' in r && r.error === 'badValue', rel);
++  }
++  assert.deepEqual(p('SETTINGS_PTR:/home/me/team.json:/gty/presenter'), { kind: 'pointer', path: '/home/me/team.json', pointer: ['gty', 'presenter'] });
++  // Split at the last ':', so Windows drive letters stay in the path.
++  assert.deepEqual(p('SETTINGS_PTR:C:\\Users\\me\\team.json:/gty/presenter'), { kind: 'pointer', path: 'C:\\Users\\me\\team.json', pointer: ['gty', 'presenter'] });
++  assert.deepEqual(p('SETTINGS_PTR:C:/team.json:/a'), { kind: 'pointer', path: 'C:/team.json', pointer: ['a'] });
++  // A ':' in the pointer is written %3A (either case); RFC 6901 escapes still apply.
++  assert.deepEqual(p('SETTINGS_PTR:/t.json:/profiles/work%3Adark'), { kind: 'pointer', path: '/t.json', pointer: ['profiles', 'work:dark'] });
++  assert.deepEqual(p('SETTINGS_PTR:/t.json:/a%3ab/c~1d/e~0f'), { kind: 'pointer', path: '/t.json', pointer: ['a:b', 'c/d', 'e~f'] });
++  // An empty pointer is the whole document.
++  assert.deepEqual(p('SETTINGS_PTR:/t.json:'), { kind: 'pointer', path: '/t.json', pointer: [] });
++  for (const bad of ['SETTINGS_PTR:/t.json', 'SETTINGS_PTR:/t.json:gty', 'SETTINGS_PTR:/t.json:/a~2', 'SETTINGS_PTR:t.json:/a', 'SETTINGS_PTR:C:\\t.json']) {
++    const r = p(bad);
++    assert.ok('ok' in r && r.error === 'badValue', bad);
++  }
++  // A ':' left unescaped in the pointer splits there: the path is then not what was meant.
++  const unescaped = p('SETTINGS_PTR:/t.json:/a:b');
++  assert.ok('ok' in unescaped && unescaped.error === 'badValue');
++  assert.deepEqual(p(`SETTINGS_INLINE:${b64('{"codeGty.fontSize": 22}')}`), { kind: 'inline', text: '{"codeGty.fontSize": 22}' });
++  const notUtf8 = p(`SETTINGS_INLINE:${Buffer.from([0xff, 0xfe, 0x7b]).toString('base64')}`);
++  assert.ok('ok' in notUtf8 && notUtf8.error === 'badValue');
++  const big = p(`SETTINGS_INLINE:${b64(' '.repeat(1024 * 1024 + 1))}`);
++  assert.ok('ok' in big && big.error === 'badValue');
++  for (const other of ['SETTINGS_JQ:.gty', 'FILE:/x', 'A1_B:x', 'X:']) {
++    const r = p(other);
++    const prefix = other.slice(0, other.indexOf(':'));
++    assert.ok('ok' in r && r.error === 'unsupportedSpec' && r.message.includes(`${prefix}:`), other);
++  }
++});
++
++test('absolute paths', () => {
++  for (const yes of ['/', '/a/b', 'C:\\', 'c:/x', '\\\\srv\\share\\x']) assert.ok(isAbsolutePath(yes), yes);
++  for (const no of ['', 'a', './a', '../a', '~/a', '~', 'C:', 'C:x', '\\x', '\\\\srv']) assert.ok(!isAbsolutePath(no), no);
++});
++
++test('resolving specs: names, inline, files and pointers', async () => {
++  const profiles = {
++    Presenter: { 'codeGty.fontSize': 22 },
++    'SETTINGS_PATH:odd': { 'codeGty.fontSize': 9 },
++    Broken: 'not an object',
++  };
++  const files: Record<string, string> = {
++    '/home/me/work.json': '// work\n{ "codeGty.fontSize": 18, "codeGty.env": {}, }',
++    'C:\\team.json': '{ "gty": { "presenter": { "terminal.integrated.lineHeight": 1.5 }, "list": [1], "a:b": { "codeGty.fontSize": 7 } } /* end */ }',
++    '/bad.json': '{ nope',
++    '/array.json': '[1, 2]',
++  };
++  const sources = {
++    profiles,
++    readText: async (path: string) => {
++      if (!(path in files)) throw new Error('ENOENT');
++      return files[path];
++    },
++  };
++  const r = (spec: string, s: Parameters<typeof resolveProfileSpec>[1] = sources) => resolveProfileSpec(spec, s);
++  assert.deepEqual(await r(''), { ok: true, spec: '', values: {}, ignored: [] });
++  assert.deepEqual(await r('Presenter'), { ok: true, spec: 'Presenter', values: { 'codeGty.fontSize': 22 }, ignored: [] });
++  assert.deepEqual(await r('NAME:SETTINGS_PATH:odd'), { ok: true, spec: 'NAME:SETTINGS_PATH:odd', values: { 'codeGty.fontSize': 9 }, ignored: [] });
++  for (const missing of ['Nope', 'Broken', 'toString', '__proto__', 'NAME:']) {
++    const x = await r(missing);
++    assert.ok(!x.ok && x.error === 'profileNotFound', missing);
++  }
++  const noProfiles = await r('Presenter', { profiles: undefined });
++  assert.ok(!noProfiles.ok && noProfiles.error === 'profileNotFound');
++  assert.deepEqual(await r(`SETTINGS_INLINE:${b64('{ "codeGty.fontSize": 20, /* c */ }')}`), { ok: true, spec: `SETTINGS_INLINE:${b64('{ "codeGty.fontSize": 20, /* c */ }')}`, values: { 'codeGty.fontSize': 20 }, ignored: [] });
++  const inlineArray = await r(`SETTINGS_INLINE:${b64('[1]')}`);
++  assert.ok(!inlineArray.ok && inlineArray.error === 'badValue');
++  const inlineBad = await r(`SETTINGS_INLINE:${b64('{')}`);
++  assert.ok(!inlineBad.ok && inlineBad.error === 'badValue');
++  const work = await r('SETTINGS_PATH:/home/me/work.json');
++  assert.deepEqual(work, { ok: true, spec: 'SETTINGS_PATH:/home/me/work.json', values: { 'codeGty.fontSize': 18 }, ignored: ['codeGty.env'] });
++  assert.deepEqual((await r('SETTINGS_PTR:C:\\team.json:/gty/presenter')).ok && (await r('SETTINGS_PTR:C:\\team.json:/gty/presenter')), {
++    ok: true,
++    spec: 'SETTINGS_PTR:C:\\team.json:/gty/presenter',
++    values: { 'terminal.integrated.lineHeight': 1.5 },
++    ignored: [],
++  });
++  const colon = await r('SETTINGS_PTR:C:\\team.json:/gty/a%3Ab');
++  assert.ok(colon.ok && colon.values['codeGty.fontSize'] === 7);
++  for (const [spec, why] of [
++    ['SETTINGS_PATH:/missing.json', 'cannot read'],
++    ['SETTINGS_PATH:/bad.json', 'not JSON'],
++    ['SETTINGS_PATH:/array.json', 'not a JSON object'],
++    ['SETTINGS_PTR:C:\\team.json:/gty/nope', 'nothing at that pointer'],
++    ['SETTINGS_PTR:C:\\team.json:/gty/list', 'not a JSON object at that pointer'],
++  ]) {
++    const x = await r(spec);
++    assert.ok(!x.ok && x.error === 'badSettingsFile' && x.message.includes(why), `${spec}: ${JSON.stringify(x)}`);
++  }
++  const big = await r('SETTINGS_PATH:/big.json', { profiles, readText: async () => ' '.repeat(1024 * 1024 + 1) });
++  assert.ok(!big.ok && big.error === 'badSettingsFile');
++  // A host that cannot read files yet.
++  const noFiles = await r('SETTINGS_PATH:/home/me/work.json', { profiles });
++  assert.ok(!noFiles.ok && noFiles.error === 'badSettingsFile');
++  const jq = await r('SETTINGS_JQ:.x');
++  assert.ok(!jq.ok && jq.error === 'unsupportedSpec');
++  const rel = await r('SETTINGS_PATH:work.json');
++  assert.ok(!rel.ok && rel.error === 'badValue');
++});
++
++test('JSON Pointer: RFC 6901 examples', () => {
++  const doc = JSON.parse(`{
++    "foo": ["bar", "baz"], "": 0, "a/b": 1, "c%d": 2, "e^f": 3, "g|h": 4, "i\\\\j": 5, "k\\"l": 6, " ": 7, "m~n": 8
++  }`);
++  const at = (p: string) => resolvePointer(doc, parsePointer(p)!);
++  assert.deepEqual(at(''), doc);
++  assert.deepEqual(at('/foo'), ['bar', 'baz']);
++  assert.equal(at('/foo/0'), 'bar');
++  assert.equal(at('/'), 0);
++  assert.equal(at('/a~1b'), 1);
++  assert.equal(at('/c%d'), 2);
++  assert.equal(at('/e^f'), 3);
++  assert.equal(at('/g|h'), 4);
++  assert.equal(at('/i\\j'), 5);
++  assert.equal(at('/k"l'), 6);
++  assert.equal(at('/ '), 7);
++  assert.equal(at('/m~0n'), 8);
++  // ~01 is ~1 literally, not /.
++  assert.deepEqual(parsePointer('/~01'), ['~1']);
++  assert.equal(at('/foo/2'), undefined);
++  assert.equal(at('/foo/01'), undefined);
++  assert.equal(at('/foo/-'), undefined);
++  assert.equal(at('/nope'), undefined);
++  assert.equal(at('/foo/0/x'), undefined);
++  assert.equal(resolvePointer({}, parsePointer('/constructor')!), undefined);
++  assert.equal(parsePointer('foo'), undefined);
++  assert.equal(parsePointer('/a~'), undefined);
++  assert.equal(parsePointer('/a~2'), undefined);
++});
++
++test('JSONC: comments and trailing commas, as VS Code settings allow', () => {
++  assert.deepEqual(
++    parseJsonc(`\ufeff// settings
++{
++  "a": 1, // one
++  /* block
++     comment */ "b": [1, 2, /* x */ ],
++  "c": "// not a comment /* nor this */",
++  "d": "quote \\" // still a string",
++  "e": { "f": true, },
++}
++`),
++    { a: 1, b: [1, 2], c: '// not a comment /* nor this */', d: 'quote " // still a string', e: { f: true } },
++  );
++  assert.deepEqual(parseJsonc('[1,]'), [1]);
++  assert.deepEqual(parseJsonc('{"a":"x,"}'), { a: 'x,' });
++  assert.deepEqual(parseJsonc('{"a":1,//c\n}'), { a: 1 });
++  assert.equal(parseJsonc('3 // n'), 3);
++  for (const bad of ['{"a":1,,}', '[,]', '{', '/* open', '{"a": 1} x', '', '{a: 1}', "{'a': 1}"]) assert.throws(() => parseJsonc(bad), SyntaxError, bad);
++});
+diff --git a/extension/test/unit/sessionSettings.test.ts b/extension/test/unit/sessionSettings.test.ts
+new file mode 100644
+index 0000000..b7a8dee
+--- /dev/null
++++ b/extension/test/unit/sessionSettings.test.ts
+@@ -0,0 +1,305 @@
++// A tab's settings layers in the shared session (PLAN-osc1337-osc50-control
++// §4.1): the start profile, overrides, profile switches, RIS (and not
++// DECSTR), and the checkpoint `meta` that carries them across a reload.
++// Runs core/session.ts with the real libghostty-vt engine and a fake
++// platform, view and sidecar.
++
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { buildWebviewConfig } from '../../src/core/config';
++import type { Disposable, MessageItem, Platform, TerminalView } from '../../src/core/platform';
++import { CreateOptions, SessionHost, TerminalSession } from '../../src/core/session';
++import type { Claimed, SidecarClient } from '../../src/core/sidecarClient';
++import type { HostToWebview, WebviewConfig } from '../../src/shared/messages';
++
++const WASM = process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm');
++const vtModule = new WebAssembly.Module(readFileSync(WASM));
++const tick = () => new Promise((r) => setImmediate(r));
++
++async function until(cond: () => boolean, what: string): Promise<void> {
++  for (let i = 0; i < 200 && !cond(); i++) await tick();
++  assert.ok(cond(), `timed out waiting for ${what}`);
++}
++
++class FakeView implements TerminalView {
++  active = true;
++  visible = true;
++  title = '';
++  posts: HostToWebview[] = [];
++  private onMsg: ((raw: unknown) => void) | undefined;
++  private onDisp: (() => void) | undefined;
++  post(msg: HostToWebview): void {
++    this.posts.push(msg);
++  }
++  reveal(): void {}
++  dispose(): void {
++    this.onDisp?.();
++  }
++  onMessage(fn: (raw: unknown) => void): Disposable {
++    this.onMsg = fn;
++    return { dispose: () => undefined };
++  }
++  onViewState(): Disposable {
++    return { dispose: () => undefined };
++  }
++  onDispose(fn: () => void): Disposable {
++    this.onDisp = fn;
++    return { dispose: () => undefined };
++  }
++  send(msg: unknown): void {
++    this.onMsg?.(msg);
++  }
++  /** The config in the last `config` or `init` message. */
++  lastConfig(): WebviewConfig | undefined {
++    for (let i = this.posts.length - 1; i >= 0; i--) {
++      const p = this.posts[i];
++      if (p.type === 'config' || p.type === 'init') return p.config;
++    }
++    return undefined;
++  }
++}
++
++class FakeSidecar {
++  readonly persistent = true;
++  spawned = 0;
++  checkpoints: { id: number; meta: Record<string, unknown> }[] = [];
++  claimed: Claimed | undefined;
++  allocateId(): number {
++    return 7;
++  }
++  spawnSession(): void {
++    this.spawned++;
++  }
++  input(): void {}
++  resize(): void {}
++  ack(): void {}
++  kill(): void {}
++  forget(): void {}
++  queryProcess(): void {}
++  decode(): Promise<undefined> {
++    return Promise.resolve(undefined);
++  }
++  checkpoint(id: number, _position: number, meta: object): void {
++    // As the daemon keeps it: JSON.
++    this.checkpoints.push({ id, meta: JSON.parse(JSON.stringify(meta)) });
++  }
++  claim(): Promise<Claimed | undefined> {
++    return Promise.resolve(this.claimed);
++  }
++}
++
++function makeSession(settings: Record<string, unknown>, sidecar: FakeSidecar, options: CreateOptions = {}) {
++  const read = (section: string, key: string) => settings[`${section}.${key}`];
++  const log = { info: () => undefined, warn: () => undefined, error: () => undefined };
++  const platform: Platform = {
++    os: 'linux',
++    setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
++    terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
++    webviewConfig: (layers) => buildWebviewConfig(read, 'linux', layers),
++    workspaceName: 'ws',
++    log,
++    clipboard: { readText: async () => '', writeText: async () => undefined },
++    windowFocused: () => true,
++    colorScheme: () => 'dark',
++    showMessage: <T extends MessageItem>() => Promise.resolve<T | undefined>(undefined),
++    progress: () => ({ report: () => undefined, done: () => undefined }),
++    openLink: async () => undefined,
++  };
++  const host: SessionHost = {
++    platform,
++    extensionVersion: 'test',
++    log,
++    sidecar: async () => sidecar as unknown as SidecarClient,
++    vtModule: () => vtModule,
++    planLaunch: () => ({ shell: { command: '/bin/sh', args: [] }, env: {}, cwd: '/', shellIntegration: false }),
++    onSessionFocused: () => undefined,
++    onSessionClosed: () => undefined,
++    onSequence: () => undefined,
++    onStatusChanged: () => undefined,
++    reopen: () => undefined,
++    shuttingDown: false,
++  };
++  const view = new FakeView();
++  const session = new TerminalSession(host, view, 1, options, !!options.claim);
++  return { session, view };
++}
++
++async function start(settings: Record<string, unknown>, sidecar: FakeSidecar, options: CreateOptions = {}) {
++  const s = makeSession(settings, sidecar, options);
++  s.view.send({ type: 'ready' });
++  s.view.send({ type: 'resize', cols: 80, rows: 24, cellWidth: 9, cellHeight: 18 });
++  await until(() => s.session.id !== 0 && (sidecar.spawned > 0 || !!sidecar.claimed), 'the session to start');
++  await tick();
++  return s;
++}
++
++function close(s: { session: TerminalSession; view: FakeView }): void {
++  s.session.kill();
++  s.view.dispose();
++}
++
++const SETTINGS = {
++  'codeGty.fontSize': 14,
++  'codeGty.colors': { background: '#000000' },
++  'codeGty.settingsProfiles': {
++    Start: { 'codeGty.fontSize': 20 },
++    Presenter: { 'codeGty.fontSize': 22, 'terminal.integrated.lineHeight': 1.2, 'codeGty.colors': { background: '#fdfdfd' } },
++  },
++  'codeGty.settingsProfile': 'Start',
++};
++
++test('a new tab starts with codeGty.settingsProfile; overrides win over it', async () => {
++  const sidecar = new FakeSidecar();
++  const s = await start(SETTINGS, sidecar);
++  assert.equal(s.session.settingsProfile, 'Start');
++  assert.equal(s.session.config().fontSize, 20);
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  assert.ok(s.session.setOverride('size', 30).ok);
++  assert.equal(s.session.config().fontSize, 30);
++  assert.equal(s.view.lastConfig()?.fontSize, 30);
++  const refused = s.session.setOverride('codeGty.osc52', 'readWrite');
++  assert.ok(!refused.ok && refused.error === 'notAllowed');
++  assert.ok(s.session.unsetOverride('size').ok);
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  close(s);
++});
++
++test('a tab with no start profile, and an unknown one, uses settings', async () => {
++  for (const spec of ['', 'Nope']) {
++    const sidecar = new FakeSidecar();
++    const s = await start({ ...SETTINGS, 'codeGty.settingsProfile': spec }, sidecar);
++    assert.equal(s.session.settingsProfile, undefined, spec);
++    assert.equal(s.session.config().fontSize, 14);
++    close(s);
++  }
++});
++
++test('switching profile keeps the overrides for keys the profile does not set', async () => {
++  const sidecar = new FakeSidecar();
++  const s = await start(SETTINGS, sidecar);
++  s.session.setOverride('size', 30);
++  s.session.setOverride('letterSpacing', 2);
++  s.session.setOverride('colors.background', '#101010');
++  s.session.setOverride('colors.selectionBackground', '#202020');
++  const r = await s.session.switchProfile('Presenter');
++  assert.ok(r.ok);
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  assert.deepEqual(s.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2, 'codeGty.colors': { selectionBackground: '#202020' } });
++  const cfg = s.view.lastConfig()!;
++  assert.equal(cfg.fontSize, 22);
++  assert.equal(cfg.lineHeight, 1.2);
++  assert.equal(cfg.letterSpacing, 2);
++  assert.deepEqual(cfg.colors, { background: '#fdfdfd', selectionBackground: '#202020' });
++  // An unknown profile changes nothing.
++  const missing = await s.session.switchProfile('Nope');
++  assert.ok(!missing.ok && missing.error === 'profileNotFound');
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  // Back to settings: removes no overrides.
++  assert.ok((await s.session.switchProfile('')).ok);
++  assert.equal(s.session.settingsProfile, undefined);
++  assert.deepEqual(s.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2, 'codeGty.colors': { selectionBackground: '#202020' } });
++  assert.equal(s.session.config().fontSize, 14);
++  close(s);
++});
++
++test('RIS clears the overrides and goes back to the start profile; DECSTR does not', async () => {
++  const sidecar = new FakeSidecar();
++  const s = await start(SETTINGS, sidecar);
++  s.session.setOverride('letterSpacing', 2);
++  await s.session.switchProfile('Presenter');
++  const out = (text: string) => s.session.onOutput(new TextEncoder().encode(text));
++  out('\x1b[!p'); // DECSTR
++  await tick();
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  assert.deepEqual(s.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2 });
++  const posts = s.view.posts.length;
++  out('\x1bc'); // RIS
++  await tick();
++  assert.equal(s.session.settingsProfile, 'Start');
++  assert.deepEqual(s.session.settingsOverrides, {});
++  // The page got the reset config after the RIS itself.
++  const after = s.view.posts.slice(posts);
++  const outputAt = after.findIndex((p) => p.type === 'output');
++  const configAt = after.findIndex((p) => p.type === 'config');
++  assert.ok(outputAt >= 0 && configAt > outputAt, JSON.stringify(after.map((p) => p.type)));
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  assert.equal(s.view.lastConfig()?.letterSpacing, 0);
++  // Nothing to reset: no new config.
++  const again = s.view.posts.length;
++  out('\x1bc');
++  await tick();
++  assert.equal(s.view.posts.slice(again).filter((p) => p.type === 'config').length, 0);
++  close(s);
++});
++
++test('RIS with no start profile clears the profile too', async () => {
++  const sidecar = new FakeSidecar();
++  const s = await start({ ...SETTINGS, 'codeGty.settingsProfile': '' }, sidecar);
++  await s.session.switchProfile('Presenter');
++  s.session.onOutput(new TextEncoder().encode('\x1bc'));
++  await tick();
++  assert.equal(s.session.settingsProfile, undefined);
++  assert.equal(s.view.lastConfig()?.fontSize, 14);
++  close(s);
++});
++
++test('the checkpoint keeps overrides and profiles, and a claim restores them', async () => {
++  const sidecar = new FakeSidecar();
++  const a = await start(SETTINGS, sidecar);
++  await a.session.switchProfile('Presenter');
++  a.session.setOverride('letterSpacing', 3);
++  a.session.setOverride('colors.red', '#aa0000');
++  a.session.checkpointNow();
++  const meta = sidecar.checkpoints.at(-1)!.meta;
++  assert.deepEqual(meta.overrides, { 'terminal.integrated.letterSpacing': 3, 'codeGty.colors': { red: '#aa0000' } });
++  assert.deepEqual(meta.profile, { spec: 'Presenter', values: SETTINGS['codeGty.settingsProfiles'].Presenter });
++  assert.deepEqual(meta.startProfile, { spec: 'Start', values: { 'codeGty.fontSize': 20 } });
++  assert.equal(meta.scrollback, 1000);
++  close(a);
++
++  // Another window claims it; settings have changed since (the profile is
++  // kept as resolved, and the start profile is the one the tab began with).
++  const changed = { ...SETTINGS, 'codeGty.settingsProfile': '', 'codeGty.settingsProfiles': {} };
++  const sidecar2 = new FakeSidecar();
++  sidecar2.claimed = { cols: 80, rows: 24, pid: 1, exact: false, exited: false, meta: meta as Claimed['meta'], data: new Uint8Array() };
++  const b = await start(changed, sidecar2, { claim: 7 });
++  assert.equal(sidecar2.spawned, 0);
++  assert.equal(b.session.settingsProfile, 'Presenter');
++  assert.deepEqual(b.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 3, 'codeGty.colors': { red: '#aa0000' } });
++  const cfg = b.view.lastConfig()!;
++  assert.equal(cfg.fontSize, 22);
++  assert.equal(cfg.letterSpacing, 3);
++  assert.deepEqual(cfg.colors, { background: '#fdfdfd', red: '#aa0000' });
++  b.session.onOutput(new TextEncoder().encode('\x1bc'));
++  await tick();
++  assert.equal(b.session.settingsProfile, 'Start');
++  assert.equal(b.view.lastConfig()?.fontSize, 20);
++  close(b);
++
++  // A checkpoint from before this change (no settings fields): settings only.
++  const sidecar3 = new FakeSidecar();
++  sidecar3.claimed = { cols: 80, rows: 24, pid: 1, exact: false, exited: false, meta: { title: 'old', cwd: '/' }, data: new Uint8Array() };
++  const c = await start(SETTINGS, sidecar3, { claim: 7 });
++  assert.equal(c.session.settingsProfile, undefined);
++  assert.deepEqual(c.session.settingsOverrides, {});
++  assert.equal(c.session.config().fontSize, 14);
++  close(c);
++
++  // Restored values are checked again.
++  const sidecar4 = new FakeSidecar();
++  sidecar4.claimed = {
++    cols: 80,
++    rows: 24,
++    pid: 1,
++    exact: false,
++    exited: false,
++    meta: { overrides: { 'codeGty.env': { X: '1' }, 'codeGty.fontSize': 'huge', 'terminal.integrated.cursorWidth': 2 }, profile: { spec: 'P', values: { 'gty.browser': 'x' } } },
++    data: new Uint8Array(),
++  };
++  const d = await start(SETTINGS, sidecar4, { claim: 7 });
++  assert.deepEqual(d.session.settingsOverrides, { 'terminal.integrated.cursorWidth': 2 });
++  assert.equal(d.session.settingsProfile, 'P');
++  close(d);
++});
+diff --git a/extension/test/unit/controlFacts.test.ts b/extension/test/unit/controlFacts.test.ts
+new file mode 100644
+index 0000000..ececb2c
+--- /dev/null
++++ b/extension/test/unit/controlFacts.test.ts
+@@ -0,0 +1,143 @@
++// What libghostty-vt does with the sequences PLAN-osc1337-osc50-control acts
++// on (step 1's checks, §2 fact 2, §4.1, §5.3, §5.6). Later steps rely on
++// these; if a libghostty-vt update changes one, the plan's assumption must be
++// revisited.
++
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { E, OK, S, Vt } from '../../vt/core';
++import { loadVtSync } from '../../vt/loader';
++import { Terminal } from '../../vt/terminal';
++
++const WASM = process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm');
++const mod = new WebAssembly.Module(readFileSync(WASM));
++const load = (): Vt => loadVtSync(mod, { trackLeaks: true });
++const ESC = '\x1b';
++const ST = `${ESC}\\`;
++const BEL = '\x07';
++
++function recorder() {
++  const vt = load();
++  const events: string[] = [];
++  const t = Terminal.create(vt, {
++    cols: 80,
++    rows: 24,
++    unknownMaxBytes: 4096,
++    effects: {
++      writePty: (d) => events.push(`reply:${Buffer.from(d).toString('latin1')}`),
++      titleChanged: (s) => events.push(`title:${s}`),
++      pwdChanged: (s) => events.push(`pwd:${s}`),
++      bell: () => events.push('bell'),
++      size: () => ({ rows: 24, cols: 80, cellWidth: 9, cellHeight: 18 }),
++      clipboardWrite: (r) => (events.push(`clip:${r.location}:${Buffer.from(r.contents[0]?.data ?? []).toString()}`), { result: 'SUCCESS' }),
++      desktopNotification: (a, b) => events.push(`notify:${a}|${b}`),
++      unknownSequence: (s) => events.push(`unknown:${Buffer.from(s.content).toString()}:${s.kind === 'osc' ? s.terminator : ''}`),
++      reset: () => events.push('reset'),
++    },
++  });
++  const run = (text: string) => {
++    events.length = 0;
++    t.write(text);
++    return [...events];
++  };
++  return { t, run };
++}
++
++test('fact 2: libghostty-vt leaves every OSC 50 form to unknownSequence', () => {
++  const { t, run } = recorder();
++  for (const body of ['?', 'Monospace:size=12', 'xft:Mono', '#+2', '#-', '#0', '#', '#3', 'CursorShape=1', 'BlinkingCursorEnabled=1', 'CustomCursorColor=#ff0000', 'UseCustomCursorColor=0']) {
++    assert.deepEqual(run(`${ESC}]50;${body}${ST}`), [`unknown:50;${body}:st`], body);
++  }
++  assert.deepEqual(run(`${ESC}]50;?${BEL}`), ['unknown:50;?:bel']);
++  t.dispose();
++});
++
++test('fact 2: libghostty-vt consumes OSC 1337 itself, so it never reaches unknownSequence', () => {
++  // Not as the plan assumed: every `1337;…` body is swallowed. Only
++  // CurrentDir (as OSC 7) and Copy (as OSC 52) have an effect. The host
++  // engine has to classify OSC 1337 before libghostty-vt sees it (§14.6).
++  const { t, run } = recorder();
++  const silent = [
++    'ReportCellSize',
++    'Capabilities',
++    'ReportVariable=bmFtZQ==',
++    'UnicodeVersion=9',
++    'ShellIntegrationVersion=1;shell=bash',
++    'CursorShape=1',
++    'SetColors=fg=ff0000',
++    'HighlightCursorLine=yes',
++    'ClearScrollback',
++    'SetProfile=Presenter',
++    'RemoteHost=u@h',
++    'SetUserVar=a=Yg==',
++    'SetMark',
++    'CopyToClipboard=',
++    'EndCopy',
++    'Notification=message=hi',
++    'RequestAttention=yes',
++    'OpenURL=:aHR0cDovL3g=',
++    'AddAnnotation=hi',
++    'AddHiddenAnnotation=hi',
++    'StealFocus',
++    'Gty.Ctl=e30=',
++    'NoSuchCommand',
++  ];
++  for (const body of silent) assert.deepEqual(run(`${ESC}]1337;${body}${ST}`), [], body);
++  assert.deepEqual(run(`${ESC}]1337;CurrentDir=/tmp${ST}`), ['pwd:/tmp']);
++  assert.deepEqual(run(`${ESC}]1337;Copy=:aGk=${ST}`), ['clip:standard:hi']);
++  // iTerm2's documented SetProfile example omits the ';': that one is unknown.
++  assert.deepEqual(run(`${ESC}]1337SetProfile=x${ST}`), ['unknown:1337SetProfile=x:st']);
++  t.dispose();
++});
++
++test('§4.1: the reset effect fires on RIS, not on DECSTR', () => {
++  const { t, run } = recorder();
++  assert.deepEqual(run(`${ESC}[!p`), []);
++  assert.deepEqual(run(`${ESC}c`), ['reset']);
++  assert.deepEqual(run(`${ESC}[?1049h${ESC}c`), ['reset']);
++  t.dispose();
++});
++
++test('§5.3/§5.6: libghostty-vt has tracked grid references that follow text into scrollback', () => {
++  // Not wrapped in vt/*.ts yet. Signatures (from the module and this test):
++  //   ghostty_terminal_grid_ref_track(terminal, const GhosttyPoint*, GhosttyTrackedGridRef* out) -> result
++  //   ghostty_tracked_grid_ref_point(tracked, GhosttyPointTag, GhosttyPointCoordinate* out) -> result
++  //   ghostty_tracked_grid_ref_has_value(tracked) -> bool; ghostty_tracked_grid_ref_free(tracked)
++  const vt = load();
++  const ex = vt.ex as unknown as Record<string, (...a: number[]) => number>;
++  const t = Terminal.create(vt, { cols: 20, rows: 5, scrollbackLines: 100 });
++  t.write('l0\r\nl1\r\nMARK\r\nl3');
++  const tracked = vt.withScratch((take) => {
++    const p = take(S.GhosttyPoint.size);
++    vt.u8.fill(0, p, p + S.GhosttyPoint.size);
++    vt.dv.setInt32(p + S.GhosttyPoint.f.tag, E.GhosttyPointTag.ACTIVE, true);
++    const c = p + S.GhosttyPoint.f.value + S.GhosttyPointValue.f.coordinate;
++    vt.dv.setUint16(c + S.GhosttyPointCoordinate.f.x, 1, true);
++    vt.dv.setUint32(c + S.GhosttyPointCoordinate.f.y, 2, true);
++    const out = take(4);
++    assert.equal(ex.ghostty_terminal_grid_ref_track(t.handle, p, out), OK);
++    return vt.dv.getUint32(out, true);
++  });
++  const at = (tag: number) =>
++    vt.withScratch((take) => {
++      const out = take(S.GhosttyPointCoordinate.size);
++      if (ex.ghostty_tracked_grid_ref_point(tracked, tag, out) !== OK) return undefined;
++      return `${vt.dv.getUint16(out + S.GhosttyPointCoordinate.f.x, true)},${vt.dv.getUint32(out + S.GhosttyPointCoordinate.f.y, true)}`;
++    });
++  assert.equal(at(E.GhosttyPointTag.ACTIVE), '1,2');
++  assert.equal(at(E.GhosttyPointTag.SCREEN), '1,2');
++  for (let i = 0; i < 10; i++) t.write(`\r\nmore${i}`);
++  // Scrolled off the active area: still the same row of the screen, now in history.
++  assert.equal(at(E.GhosttyPointTag.ACTIVE), undefined);
++  assert.equal(at(E.GhosttyPointTag.SCREEN), '1,2');
++  assert.equal(at(E.GhosttyPointTag.HISTORY), '1,2');
++  assert.equal(ex.ghostty_tracked_grid_ref_has_value(tracked), 1);
++  // Erased with the scrollback (RIS here): the reference goes empty.
++  t.write(`${ESC}c`);
++  assert.equal(ex.ghostty_tracked_grid_ref_has_value(tracked), 0);
++  assert.equal(at(E.GhosttyPointTag.SCREEN), undefined);
++  ex.ghostty_tracked_grid_ref_free(tracked);
++  t.dispose();
++});
+diff --git a/extension/src/core/config.ts b/extension/src/core/config.ts
+index 1eee3ac..21ab40f 100644
+--- a/extension/src/core/config.ts
++++ b/extension/src/core/config.ts
+@@ -4,6 +4,7 @@
+ 
+ import { defaultPassThrough, fullScreenPassThrough, Platform } from '../shared/keys';
+ import type { WebviewConfig } from '../shared/messages';
++import { clamp, isFontWeightString, layeredReader, LIMITS, SettingsLayers } from './control';
+ 
+ /** Bundled in media/fonts and declared in media/webview.css. Keep in sync with package.json. */
+ export const BUNDLED_FONT = "'IosevkaTerm Nerd Font Mono', monospace";
+@@ -15,7 +16,12 @@ export type SettingsSection = 'terminal.integrated' | 'codeGty' | 'editor';
+ /** A setting's value, or undefined when not set (and without a default of its own). */
+ export type SettingsReader = (section: SettingsSection, key: string) => unknown;
+ 
+-export function buildWebviewConfig(read: SettingsReader, platform: Platform): WebviewConfig {
++/**
++ * The page's config. With `layers`, a tab's settings profile and overrides
++ * are read before the settings themselves (./control.ts).
++ */
++export function buildWebviewConfig(settings: SettingsReader, platform: Platform, layers?: SettingsLayers): WebviewConfig {
++  const read = layeredReader(settings, layers);
+   const reader = (section: SettingsSection) => ({
+     get: <T>(key: string, fallback?: T): T => (read(section, key) ?? fallback) as T,
+   });
+@@ -32,20 +38,20 @@ export function buildWebviewConfig(read: SettingsReader, platform: Platform): We
+       ? t.get<string>('fontFamily') || editor.get<string>('fontFamily') || BUNDLED_FONT
+       : gtyFont?.trim() || BUNDLED_FONT;
+   const rightClickDefault = platform === 'windows' ? 'copyPaste' : platform === 'mac' ? 'selectWord' : 'default';
+-  const weight = (v: unknown, fallback: string) => (typeof v === 'number' ? String(v) : typeof v === 'string' && /^(normal|bold|[1-9]00)$/.test(v) ? v : fallback);
++  const weight = (v: unknown, fallback: string) => (typeof v === 'number' ? String(v) : isFontWeightString(v) ? v : fallback);
+   return {
+     fontFamily,
+     fontSize: g.get<number | null>('fontSize') || t.get<number>('fontSize') || editor.get<number>('fontSize') || 14,
+-    lineHeight: clamp(t.get<number>('lineHeight', 1), 1, 3),
+-    letterSpacing: clamp(t.get<number>('letterSpacing', 0), -5, 20),
++    lineHeight: clamp(t.get<number>('lineHeight', 1), ...LIMITS.lineHeight),
++    letterSpacing: clamp(t.get<number>('letterSpacing', 0), ...LIMITS.letterSpacing),
+     fontWeight: weight(t.get('fontWeight'), 'normal'),
+     fontWeightBold: weight(t.get('fontWeightBold'), 'bold'),
+     cursorStyle: cursor === 'line' ? 'bar' : cursor === 'underline' ? 'underline' : 'block',
+     cursorBlink: t.get<boolean>('cursorBlinking', false),
+-    cursorWidth: clamp(t.get<number>('cursorWidth', 1), 1, 10),
+-    scrollback: clamp(t.get<number>('scrollback', 1000), 0, 1_000_000),
++    cursorWidth: clamp(t.get<number>('cursorWidth', 1), ...LIMITS.cursorWidth),
++    scrollback: clamp(t.get<number>('scrollback', 1000), ...LIMITS.scrollback),
+     drawBoldTextInBrightColors: t.get<boolean>('drawBoldTextInBrightColors', true),
+-    minimumContrastRatio: clamp(t.get<number>('minimumContrastRatio', 4.5), 1, 21),
++    minimumContrastRatio: clamp(t.get<number>('minimumContrastRatio', 4.5), ...LIMITS.minimumContrastRatio),
+     customGlyphs: t.get<boolean>('customGlyphs', true),
+     wordSeparators: t.get<string>('wordSeparators', ' ()[]{}\',"`─‘’“”|'),
+     kittyKeyboard: g.get<boolean>('kittyKeyboard', true),
+@@ -68,7 +74,3 @@ export function buildWebviewConfig(read: SettingsReader, platform: Platform): We
+   };
+ }
+ 
+-function clamp(v: number, lo: number, hi: number): number {
+-  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
+-}
+-
+diff --git a/extension/src/core/platform.ts b/extension/src/core/platform.ts
+index 935f147..91a874f 100644
+--- a/extension/src/core/platform.ts
++++ b/extension/src/core/platform.ts
+@@ -5,6 +5,7 @@
+ 
+ import type { HostToWebview, WebviewConfig } from '../shared/messages';
+ import type { Platform as KeyPlatform } from '../shared/keys';
++import type { SettingsLayers } from './control';
+ 
+ export interface Disposable {
+   dispose(): void;
+@@ -53,8 +54,11 @@ export interface Platform {
+   setting<T>(key: string, fallback: T): T;
+   /** A `terminal.integrated.*` setting (the native app has its own equivalents). */
+   terminalSetting<T>(key: string, fallback: T): T;
+-  /** Everything the terminal page needs to draw and handle keys. */
+-  webviewConfig(): WebviewConfig;
++  /**
++   * Everything the terminal page needs to draw and handle keys. With
++   * `layers`, a tab's settings profile and overrides come before the settings.
++   */
++  webviewConfig(layers?: SettingsLayers): WebviewConfig;
+   readonly workspaceName: string | undefined;
+   readonly log: Logger;
+   readonly clipboard: { readText(): Promise<string>; writeText(text: string): Promise<void> };
+diff --git a/extension/src/terminalConfig.ts b/extension/src/terminalConfig.ts
+index 49aae9c..cba9a5e 100644
+--- a/extension/src/terminalConfig.ts
++++ b/extension/src/terminalConfig.ts
+@@ -9,6 +9,7 @@ import { buildEnvironment, EnvMap, EnvPatch } from './env';
+ import { osKey, ProfileConfig, resolveShell, ShellLaunch } from './profiles';
+ import { Platform } from './shared/keys';
+ import { buildWebviewConfig } from './core/config';
++import type { SettingsLayers } from './core/control';
+ import { WebviewConfig } from './shared/messages';
+ import { injectShellIntegration } from './shellIntegration';
+ 
+@@ -25,8 +26,8 @@ function gty(): vscode.WorkspaceConfiguration {
+ 
+ export { BUNDLED_FONT } from './core/config';
+ 
+-export function webviewConfig(): WebviewConfig {
+-  return buildWebviewConfig((section, key) => vscode.workspace.getConfiguration(section).get(key), platformName());
++export function webviewConfig(layers?: SettingsLayers): WebviewConfig {
++  return buildWebviewConfig((section, key) => vscode.workspace.getConfiguration(section).get(key), platformName(), layers);
+ }
+ 
+ /** Settings that require the webview to rebuild or reconfigure. */
+diff --git a/extension/native/platform.ts b/extension/native/platform.ts
+index 57579de..83d47dd 100644
+--- a/extension/native/platform.ts
++++ b/extension/native/platform.ts
+@@ -18,7 +18,7 @@ export function nativePlatform(boot: Boot): Platform {
+     os: boot.os,
+     setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
+     terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
+-    webviewConfig: () => buildWebviewConfig(read, boot.os),
++    webviewConfig: (layers) => buildWebviewConfig(read, boot.os, layers),
+     workspaceName: undefined,
+     log: { info: log('info'), warn: log('warn'), error: log('error') },
+     clipboard: {
+diff --git a/extension/src/core/session.ts b/extension/src/core/session.ts
+index 689e279..b47494a 100644
+--- a/extension/src/core/session.ts
++++ b/extension/src/core/session.ts
+@@ -22,10 +22,22 @@ import type { KittyNotification, KittyOutcome } from '../engine/kittyNotify';
+ import { parseFileUri } from '../fileUri';
+ import { ExitMsg, ProcessInfoMsg } from '../protocol';
+ import { isMultiline } from '../shared/paste';
+-import { HostToWebview, parseWebviewMessage, PersistedState, WebviewToHost } from '../shared/messages';
++import { HostToWebview, parseWebviewMessage, PersistedState, WebviewConfig, WebviewToHost } from '../shared/messages';
+ import { BUNDLED_FAMILIES } from './config';
++import {
++  ActiveProfile,
++  overridesAfterProfileSwitch,
++  ProfileResult,
++  profileValues,
++  resolveProfileSpec,
++  restoreProfile,
++  Result,
++  setOverride,
++  Settings,
++  unsetOverride,
++} from './control';
+ import type { Disposable, LaunchPlan, Logger, MessageItem, Platform, TerminalView } from './platform';
+-import type { SessionListener, SidecarClient } from './sidecarClient';
++import type { SessionInfo, SessionListener, SidecarClient } from './sidecarClient';
+ 
+ /** Font settings already warned about, so every tab does not warn again. */
+ const warnedFonts = new Set<string>();
+@@ -59,6 +71,10 @@ export interface CreateOptions {
+ 
+ const encoder = new TextEncoder();
+ 
++function sameProfile(a: ActiveProfile | undefined, b: ActiveProfile | undefined): boolean {
++  return a === b || (!!a && !!b && a.spec === b.spec && JSON.stringify(a.values) === JSON.stringify(b.values));
++}
++
+ /** Strips characters that can disguise text shown outside the terminal. */
+ function sanitize(s: string, max = 200): string {
+   return s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, max);
+@@ -97,6 +113,12 @@ export class TerminalSession implements SessionListener {
+   private sawPrompt = false;
+   cwd: string | undefined;
+   renamed: string | undefined;
++  /** This tab's own setting changes, by full key (PLAN-osc1337-osc50-control §4.1). */
++  private overrides: Settings = {};
++  /** This tab's settings profile. */
++  private profile: ActiveProfile | undefined;
++  /** The profile the tab started with (`codeGty.settingsProfile` then): RIS goes back to it. */
++  private startProfile: ActiveProfile | undefined;
+ 
+   protected readonly platform: Platform;
+   view!: TerminalView;
+@@ -184,12 +206,18 @@ export class TerminalSession implements SessionListener {
+     this.view.post(msg);
+   }
+ 
++  /** The page config for this tab: settings, then its profile, then its overrides. */
++  config(): WebviewConfig {
++    return this.platform.webviewConfig({ overrides: this.overrides, profile: this.profile?.values });
++  }
++
+   pushConfig(): void {
+-    this.post({ type: 'config', config: this.platform.webviewConfig() });
++    const config = this.config();
++    this.post({ type: 'config', config });
+     const e = this.engine;
+     if (!e) return;
+     e.setClipboardPolicy(this.clipboardPolicy());
+-    e.setScrollback(this.platform.webviewConfig().scrollback);
++    e.setScrollback(config.scrollback);
+     e.setImages(this.setting<boolean>('images', true));
+     e.setReplyStrings(this.xtversion(), this.setting<string>('answerback', ''));
+   }
+@@ -237,7 +265,7 @@ export class TerminalSession implements SessionListener {
+       case 'ready': {
+         const recreated = this.spawned;
+         this.webviewReady = true;
+-        this.post({ type: 'init', config: this.platform.webviewConfig(), restored: this.restored && !recreated });
++        this.post({ type: 'init', config: this.config(), restored: this.restored && !recreated });
+         this.persist();
+         // A webview recreated for a running session starts from a snapshot.
+         if (this.engine) this.attachWebview();
+@@ -382,6 +410,8 @@ export class TerminalSession implements SessionListener {
+     }
+     this.sidecarClient = client;
+     this.sessionId = id;
++    // The tab's settings layers come back first: they set the engine's scrollback.
++    const hadSettings = this.restoreSettings(got.meta);
+     try {
+       this.engine = this.createEngine(got.cols, got.rows, got.exact ? got.data : undefined);
+     } catch (e) {
+@@ -403,6 +433,7 @@ export class TerminalSession implements SessionListener {
+     this.resolvePid();
+     this.host.log.info(`Session ${id}: reattached (${got.exact ? 'exact snapshot' : 'recent output only'}${got.exited ? ', exited' : ''})`);
+     this.updateTitle();
++    if (hadSettings) this.pushConfig();
+     if (this.webviewReady) this.attachWebview();
+     this.persist();
+     // Fit the session to this window.
+@@ -448,7 +479,16 @@ export class TerminalSession implements SessionListener {
+       return;
+     }
+     try {
+-      const meta = { title: this.title, cwd: this.cwd, name: this.renamed, scrollback: this.platform.webviewConfig().scrollback, workspace: this.platform.workspaceName };
++      const meta = {
++        title: this.title,
++        cwd: this.cwd,
++        name: this.renamed,
++        scrollback: this.config().scrollback,
++        workspace: this.platform.workspaceName,
++        overrides: Object.keys(this.overrides).length ? this.overrides : undefined,
++        profile: this.profile,
++        startProfile: this.startProfile,
++      };
+       this.sidecarClient.checkpoint(this.sessionId, this.consumed, meta, e.snapshot());
+       this.lastCheckpoint = Date.now();
+     } catch (err) {
+@@ -478,7 +518,7 @@ export class TerminalSession implements SessionListener {
+   }
+ 
+   private createEngine(cols: number, rows: number, restore?: Uint8Array): HostEngine {
+-    const cfg = this.platform.webviewConfig();
++    const cfg = this.config();
+     this.vt = loadVtSync(this.host.vtModule(), { log: (l) => this.host.log.info(`[vt ${this.number}] ${l}`) });
+     const opts: EngineOptions = {
+       cols,
+@@ -535,6 +575,7 @@ export class TerminalSession implements SessionListener {
+         this.status.clear();
+         this.host.onStatusChanged(this);
+         this.updateTitle();
++        this.resetSettings();
+       },
+       unknownSequence: (seq) => this.host.onSequence(this, seq),
+       colorScheme: () => this.platform.colorScheme(),
+@@ -550,6 +591,7 @@ export class TerminalSession implements SessionListener {
+     try {
+       client = await this.host.sidecar();
+       plan = this.host.planLaunch(this.cwd, this.options);
++      await this.startSettingsProfile();
+       this.engine = this.createEngine(cols, rows);
+     } catch (e) {
+       this.failed(`Could not start the terminal: ${(e as Error).message}`);
+@@ -559,6 +601,7 @@ export class TerminalSession implements SessionListener {
+     this.rows = rows;
+     this.engine.setMetrics(this.metrics);
+     this.engine.resize(cols, rows, this.metrics);
++    if (this.profile) this.pushConfig();
+     this.sidecarClient = client;
+     this.sessionId = client.allocateId();
+     this.cwd = plan.cwd;
+@@ -805,6 +848,99 @@ export class TerminalSession implements SessionListener {
+     if (e.term.getMode(Modes.REPORT_COLOR_SCHEME)) this.sidecarClient?.input(this.sessionId, `\x1b[?997;${dark ? 1 : 2}n`);
+   }
+ 
++  // ---- settings layers (PLAN-osc1337-osc50-control §4.1) -----------------
++
++  /** The tab's settings profile spec; undefined when it has none. */
++  get settingsProfile(): string | undefined {
++    return this.profile?.spec;
++  }
++
++  /** The tab's overrides, by full key (a copy). */
++  get settingsOverrides(): Settings {
++    return { ...this.overrides };
++  }
++
++  /** Changes one setting for this tab only: a §4.2 key, short or full, or `colors.<name>`. */
++  setOverride(name: string, value: unknown): Result<object> {
++    const r = setOverride(this.overrides, name, value);
++    if (!r.ok) return r;
++    this.overrides = r.overrides;
++    this.settingsChanged();
++    return { ok: true };
++  }
++
++  /** Removes one of this tab's overrides (or one colour of `colors`). */
++  unsetOverride(name: string): Result<object> {
++    const r = unsetOverride(this.overrides, name);
++    if (!r.ok) return r;
++    this.overrides = r.overrides;
++    this.settingsChanged();
++    return { ok: true };
++  }
++
++  /** Removes all of this tab's overrides. */
++  clearOverrides(): void {
++    this.overrides = {};
++    this.settingsChanged();
++  }
++
++  /**
++   * Switches this tab's settings profile (`''`: back to settings). The
++   * overrides for keys the new profile sets go; the others stay. An
++   * unknown or unreadable profile changes nothing.
++   */
++  async switchProfile(spec: string): Promise<ProfileResult> {
++    const r = await this.resolveProfile(spec);
++    if (r.ok) {
++      this.overrides = overridesAfterProfileSwitch(this.overrides, r.values);
++      this.profile = spec ? { spec, values: r.values } : undefined;
++      this.settingsChanged();
++    }
++    return r;
++  }
++
++  private resolveProfile(spec: string): Promise<ProfileResult> {
++    return resolveProfileSpec(spec, { profiles: this.setting<unknown>('settingsProfiles', {}) });
++  }
++
++  /** A new session starts with `codeGty.settingsProfile`, and RIS comes back to it. */
++  private async startSettingsProfile(): Promise<void> {
++    const spec = this.setting<unknown>('settingsProfile', '');
++    if (typeof spec !== 'string' || !spec) return;
++    const r = await this.resolveProfile(spec);
++    if (!r.ok) {
++      this.host.log.warn(`codeGty.settingsProfile ${JSON.stringify(spec)}: ${r.message}`);
++      return;
++    }
++    this.startProfile = { spec, values: r.values };
++    this.profile = this.startProfile;
++  }
++
++  /**
++   * RIS: no overrides, and the profile the tab started with. Called from the
++   * engine's `reset` effect, which RIS fires and DECSTR does not.
++   */
++  private resetSettings(): void {
++    if (!Object.keys(this.overrides).length && sameProfile(this.profile, this.startProfile)) return;
++    this.overrides = {};
++    this.profile = this.startProfile;
++    // This runs inside the engine's write: apply the config once it returns.
++    queueMicrotask(() => this.settingsChanged());
++  }
++
++  /** Takes the settings layers back from a checkpoint. True if there were any. */
++  private restoreSettings(meta: SessionInfo['meta']): boolean {
++    this.overrides = profileValues(meta?.overrides).values;
++    this.profile = restoreProfile(meta?.profile);
++    this.startProfile = restoreProfile(meta?.startProfile);
++    return !!this.profile || Object.keys(this.overrides).length > 0;
++  }
++
++  private settingsChanged(): void {
++    this.pushConfig();
++    this.scheduleCheckpoint();
++  }
++
+   // ---- actions -----------------------------------------------------------
+ 
+   /** Pastes through the host engine, which applies bracketed paste and Kitty paste events. */
+diff --git a/extension/src/core/sidecarClient.ts b/extension/src/core/sidecarClient.ts
+index 2e20398..5ae6c06 100644
+--- a/extension/src/core/sidecarClient.ts
++++ b/extension/src/core/sidecarClient.ts
+@@ -42,7 +42,12 @@ export interface SessionInfo {
+   cols: number;
+   rows: number;
+   created: number;
+-  meta: { title?: string; cwd?: string; name?: string; workspace?: string } | null;
++  /**
++   * What the owning window saved with its last checkpoint. The settings
++   * layers (`overrides`, `profile`, `startProfile`) are checked again when
++   * restored.
++   */
++  meta: { title?: string; cwd?: string; name?: string; workspace?: string; overrides?: unknown; profile?: unknown; startProfile?: unknown } | null;
+ }
+ 
+ /** A claimed session's state. */

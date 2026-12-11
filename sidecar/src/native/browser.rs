@@ -14,6 +14,7 @@ use super::boot::{self, Assets, Mode};
 use super::bridge;
 use super::http::{self, Replay, Route};
 use super::launch;
+use super::settings;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -36,6 +37,16 @@ enum FromPage {
     Open { url: String },
     ClipboardWrite { text: String },
     ClipboardRead { id: u64 },
+    ReadText { id: u64, path: String },
+    /// `gty … --persist` (PLAN-osc1337-osc50-control §4.3): no `value` removes the key.
+    SettingsUpdate {
+        id: u64,
+        key: String,
+        #[serde(default)]
+        value: Option<serde_json::Value>,
+    },
+    /// A MAC made with the local secret (§9.1).
+    VerifyLocalMac { id: u64, message: String, mac: String },
     Notify { title: String, body: String },
     Log { level: String, message: String },
     Quit,
@@ -217,7 +228,12 @@ fn connection(
             Some(a) => http::respond(&mut stream, 200, a.mime, a.bytes),
             None => http::respond(&mut stream, 404, "text/plain; charset=utf-8", b"not found"),
         },
-        Ok(Route::Boot) => http::respond(&mut stream, 200, "application/json", boot_json),
+        Ok(Route::Boot) => {
+            // The settings as they are now: a page reloaded after a change gets the new ones (§4.4).
+            let mut boot: serde_json::Value = serde_json::from_slice(boot_json).map_err(io::Error::other)?;
+            boot["settings"] = boot::read_settings(&boot::settings_file());
+            http::respond(&mut stream, 200, "application/json", boot.to_string().as_bytes())
+        }
         Ok(Route::Daemon) => {
             stream.set_read_timeout(None)?;
             let ws = tungstenite::accept(Replay::new(read, stream)).map_err(|e| io::Error::other(format!("handshake: {e}")))?;
@@ -235,12 +251,29 @@ fn connection(
 }
 
 /// The page's messages, while the page is open (its /ipc socket is the
-/// page's lifetime).
+/// page's lifetime). Between them, every second, settings.json is looked at
+/// and the page told when it changed (§4.4).
 fn ipc(mut ws: tungstenite::WebSocket<Replay>, life: &Life) -> io::Result<()> {
+    let mut watcher = settings::Watcher::new(boot::settings_file());
+    ws.get_ref().stream.set_read_timeout(Some(settings::POLL))?;
+    let settings_message = |v: serde_json::Value| Message::text(serde_json::json!({ "type": "settings", "settings": v }).to_string());
+    // What the page started with may be older than the file.
+    if ws.send(settings_message(boot::read_settings(&boot::settings_file()))).is_err() {
+        return Ok(());
+    }
     loop {
         let text = match ws.read() {
             Ok(Message::Text(t)) => t,
-            Ok(Message::Close(_)) | Err(_) => return Ok(()),
+            Ok(Message::Close(_)) => return Ok(()),
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if let Some(v) = watcher.changed() {
+                    if ws.send(settings_message(v)).is_err() {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            Err(_) => return Ok(()),
             Ok(_) => continue,
         };
         let msg = match serde_json::from_str::<FromPage>(text.as_str()) {
@@ -259,6 +292,25 @@ fn ipc(mut ws: tungstenite::WebSocket<Replay>, life: &Life) -> io::Result<()> {
             }
             FromPage::ClipboardRead { id } => {
                 let value = with_clipboard(|c| c.get_text()).unwrap_or_default();
+                let reply = serde_json::json!({ "type": "reply", "id": id, "value": value }).to_string();
+                if ws.send(Message::text(reply)).is_err() {
+                    return Ok(());
+                }
+            }
+            FromPage::ReadText { id, path } => {
+                let reply = serde_json::json!({ "type": "reply", "id": id, "value": boot::read_text_reply(&path) }).to_string();
+                if ws.send(Message::text(reply)).is_err() {
+                    return Ok(());
+                }
+            }
+            FromPage::SettingsUpdate { id, key, value } => {
+                let reply = serde_json::json!({ "type": "reply", "id": id, "value": settings::update_reply(&boot::settings_file(), &key, value) }).to_string();
+                if ws.send(Message::text(reply)).is_err() {
+                    return Ok(());
+                }
+            }
+            FromPage::VerifyLocalMac { id, message, mac } => {
+                let value = settings::verify_reply(&super::client::default_dir(), &message, &mac);
                 let reply = serde_json::json!({ "type": "reply", "id": id, "value": value }).to_string();
                 if ws.send(Message::text(reply)).is_err() {
                     return Ok(());

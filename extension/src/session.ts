@@ -2,10 +2,15 @@
 // shown in a webview panel, with VS Code providing settings, the clipboard,
 // messages and progress.
 
+import * as os from 'node:os';
 import * as vscode from 'vscode';
 import type { Disposable, MessageItem, Platform, TerminalView } from './core/platform';
+import type { PersistScope, SaveResult } from './core/ctl';
+import { verifyLocalMac } from './ctlKey';
+import { defaultDaemonDir } from './daemon';
 import { SessionHost as CoreHost, TerminalSession as CoreSession, CreateOptions } from './core/session';
 import { openLink } from './links';
+import { readTextFile } from './readText';
 import type { HostToWebview } from './shared/messages';
 import { platformName, webviewConfig } from './terminalConfig';
 
@@ -49,12 +54,74 @@ export function vscodePlatform(log: vscode.LogOutputChannel): Platform {
       return { report: (m) => report?.(m), done };
     },
     openLink,
+    hostname: () => os.hostname(),
+    readText: readTextFile,
+    saveFile,
+    setTabColor: (view, color) => (view as PanelView).setTabColor(color),
+    // code-server runs VS Code in a browser: the extension host is on the server, as in Remote.
+    ui: vscode.env.uiKind === vscode.UIKind.Web ? 'code-server' : 'vscode',
+    inspectSetting: (key) => {
+      const i = vscode.workspace.getConfiguration().inspect(key);
+      if (i?.workspaceFolderValue !== undefined || i?.workspaceValue !== undefined) return 'workspace';
+      return i?.globalValue !== undefined ? 'user' : undefined;
+    },
+    updateSetting,
+    // The secret is in the daemon's directory on this machine: the extension host's, beside the shells (Remote, code-server too).
+    verifyLocalMac: async (message, mac) => verifyLocalMac(defaultDaemonDir(), message, mac),
   };
+}
+
+/**
+ * A file a program offered (§5.5), after the user chose Save…: VS Code's save
+ * dialog, on the machine the extension host runs on (the remote one in Remote
+ * and code-server), starting in the first workspace folder or the home directory.
+ */
+async function saveFile(name: string, bytes: Uint8Array): Promise<string | undefined> {
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+  const dir = folder ?? vscode.Uri.file(os.homedir());
+  const target = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.joinPath(dir, name), title: 'Save file from terminal' });
+  if (!target) return undefined;
+  await vscode.workspace.fs.writeFile(target, bytes);
+  return target.scheme === 'file' ? target.fsPath : target.toString();
+}
+
+/**
+ * `gty … --persist` in VS Code (§4.3): `update()` in the scope the value
+ * comes from now (workspace if set there, else user), or the one asked for.
+ * `onDidChangeConfiguration` then updates every tab in every window.
+ */
+async function updateSetting(key: string, change: (current: unknown) => unknown, scope: PersistScope): Promise<SaveResult> {
+  if (scope === 'file') return { ok: false, error: 'noPersist', message: 'VS Code saves to user or workspace settings, not to a file' };
+  const config = vscode.workspace.getConfiguration();
+  const i = config.inspect(key);
+  const target = scope === 'auto' ? (i?.workspaceValue !== undefined || i?.workspaceFolderValue !== undefined ? 'workspace' : 'user') : scope;
+  if (target === 'workspace' && !vscode.workspace.workspaceFolders?.length && !vscode.workspace.workspaceFile) {
+    return { ok: false, error: 'noPersist', message: 'no workspace is open, so there are no workspace settings' };
+  }
+  try {
+    await config.update(key, change(target === 'user' ? i?.globalValue : i?.workspaceValue), target === 'user' ? vscode.ConfigurationTarget.Global : vscode.ConfigurationTarget.Workspace);
+  } catch (e) {
+    return { ok: false, error: 'badSettingsFile', message: `VS Code could not write ${key}: ${(e as Error).message}` };
+  }
+  return { ok: true, scope: target };
 }
 
 /** A webview panel as the session's view. */
 class PanelView implements TerminalView {
-  constructor(readonly panel: vscode.WebviewPanel) {}
+  /** The usual icon, which a colour dot replaces. */
+  private defaultIcon: vscode.WebviewPanel['iconPath'];
+  constructor(readonly panel: vscode.WebviewPanel) {
+    this.defaultIcon = panel.iconPath;
+  }
+  /** `SetColors=tab=`: a dot of this colour (`#rrggbb`) as the tab's icon, or the usual icon (undefined). */
+  setTabColor(color: string | undefined): void {
+    if (color === undefined) {
+      this.panel.iconPath = this.defaultIcon;
+      return;
+    }
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="${color}"/></svg>`;
+    this.panel.iconPath = vscode.Uri.parse(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+  }
   get active(): boolean {
     return this.panel.active;
   }

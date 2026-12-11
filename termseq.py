@@ -16,13 +16,29 @@ Modes
   --mode exec   print descriptions AND run the tests
 
 Selecting tests
-  termseq.py                      all tests, registry order
+  termseq.py                      all default tests, registry order
   termseq.py osc11 da1 osc8       only these, in exactly this order
   termseq.py width graphics       a group name expands to its tests
   termseq.py --list               list test ids and groups
   termseq.py -m exec -u           unattended: run only automated tests, skip ones needing a person
-  termseq.py -m exec perf         efficiency: time how fast the terminal processes output (not
-                                  run by default; --perf-mib, --perf-repeat, --perf-scrollback)
+  termseq.py all                  every test, including the opt-in ones
+
+Opt-in tests (not run by default, and not included when you name an ordinary group)
+  perf          time how fast the terminal processes output
+                (--perf-mib, --perf-repeat, --perf-scrollback)
+  persistent    can leave something behind that the script cannot undo
+  Select them with 'perf', 'persistent', 'all' or by test id. --help lists them.
+  termseq.py -m exec osc1337_setprofile --profile NAME
+
+State
+  exec mode saves what the terminal can report (modes, cursor style, colours, font,
+  title, profile) and puts it back at the end, also after Ctrl+C.
+  --reset [soft|hard]             return the terminal to its default state; hard adds RIS
+  The default test 'ris' usually clears the screen and may clear scrollback.
+
+Logging
+  --log FILE                      what the script prints, safe to 'cat' (only SGR is kept)
+  --raw-log FILE                  every byte sent to the terminal; 'cat' REPLAYS it
 
 Notes
   * Automated queries are followed by a DA1 request ("ESC [ c"). Every terminal
@@ -36,11 +52,14 @@ Notes
 """
 import argparse
 import base64
+import datetime
+import getpass
 import os
 import re
 import select
 import struct
 import sys
+import tempfile
 import termios
 import textwrap
 import time
@@ -80,6 +99,63 @@ class Cbreak:
 def out(s: str) -> None:
     sys.stdout.write(s)
     sys.stdout.flush()
+
+
+# One terminal control sequence, or a stray control character (TAB, LF, CR excepted).
+_CTRL_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"      # OSC
+    r"|\x1b[P_^X][^\x1b]*(?:\x1b\\)?"           # DCS, APC, PM, SOS
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"                 # CSI
+    r"|\x1b[ -/]*[0-~]"                         # other escapes
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_SGR_RE = re.compile(r"\x1b\[[\d;:]*m")
+
+
+def clean_for_log(s: str, keep_sgr: bool) -> str:
+    """Remove everything that could act on a terminal when the log is shown with cat."""
+    def repl(m):
+        return m.group(0) if keep_sgr and _SGR_RE.fullmatch(m.group(0)) else ""
+    return _CTRL_RE.sub(repl, s).replace("\r\n", "\n").replace("\r", "\n")
+
+
+class Tee:
+    """Stands in for sys.stdout, copying what is written to the --log and --raw-log files."""
+
+    def __init__(self, stream, log=None, raw=None, keep_sgr: bool = True):
+        self.stream, self.log, self.raw, self.keep_sgr = stream, log, raw, keep_sgr
+
+    def write(self, s: str) -> int:
+        n = self.stream.write(s)
+        if self.raw:
+            self.raw.write(s)
+            self.raw.flush()
+        self.record(clean_for_log(s, self.keep_sgr))
+        return n
+
+    def record(self, text: str) -> None:
+        """Add to the readable log only."""
+        if self.log:
+            self.log.write(text)
+            self.log.flush()
+
+    def record_raw(self, data: bytes) -> None:
+        """Add bytes written around sys.stdout to the raw log."""
+        if self.raw:
+            self.raw.flush()
+            self.raw.buffer.write(data)
+            self.raw.buffer.flush()
+
+    def __getattr__(self, name):   # flush, fileno, isatty, encoding ...
+        return getattr(self.stream, name)
+
+
+def prompt(text: str) -> str:
+    """input() that also shows up in the logs (input's own prompt would bypass them)."""
+    out(text)
+    answer = input()
+    if isinstance(sys.stdout, Tee):
+        sys.stdout.record(answer + "\n")
+    return answer
 
 
 def read_some(timeout: float) -> str:
@@ -130,7 +206,7 @@ def ask(expect: str) -> Result:
     print(f"\n  EXPECTED: {expect}")
     while True:
         try:
-            a = input("  Did you observe this?  [y]es / [n]o / [r]etry / [s]kip > ").strip().lower()
+            a = prompt("  Did you observe this?  [y]es / [n]o / [r]etry / [s]kip > ").strip().lower()
         except EOFError:
             return SKIP, "no input"
         if a in ("y", "yes"):
@@ -146,7 +222,7 @@ def ask(expect: str) -> Result:
 def offer_retry(why: str) -> bool:
     flush_input()
     try:
-        return input(f"  {why}  [r]etry / [Enter] continue > ").strip().lower() in ("r", "retry")
+        return prompt(f"  {why}  [r]etry / [Enter] continue > ").strip().lower() in ("r", "retry")
     except EOFError:
         return False
 
@@ -172,6 +248,8 @@ class T:
     kind: str           # automated | observed | interactive
     run: Callable[[], Result]
     reply: str = ""     # description of the expected reply, for queries
+    opt_in: str = ""    # "" runs by default; "perf" or "persistent" must be asked for
+    leaves: str = ""    # persistent tests: what can be left behind
 
 
 REGISTRY: List[T] = []
@@ -238,10 +316,12 @@ def visual(act: Callable[[], None], expect: str, cleanup: Optional[Callable[[], 
     """Perform the sequence, ask the user, and repeat as often as they choose 'retry'."""
     def run() -> Result:
         while True:
-            act()
-            res = ask(expect)
-            if cleanup:
-                cleanup()
+            try:
+                act()
+                res = ask(expect)
+            finally:            # also on Ctrl+C
+                if cleanup:
+                    cleanup()
             if res[0] != RETRY:
                 return res
             out("\n  --- retrying ---\n")
@@ -259,6 +339,134 @@ def png(w: int = 24, h: int = 24) -> bytes:
                                for v in (int(255 * x / (w - 1)), int(255 * y / (h - 1)), 160))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def b64(data) -> str:
+    return base64.b64encode(data.encode() if isinstance(data, str) else data).decode()
+
+
+def o1337(body: str) -> str:
+    return f"{OSC}1337;{body}{ST}"
+
+
+def o50(body: str) -> str:
+    return f"{OSC}50;{body}{ST}"
+
+
+_END = r"(?:\x07|\x1b\\)"   # a reply may end in BEL or ST
+
+
+def reply_match(seq: str, pattern: str):
+    """Send a query; the regex match of the reply, or None."""
+    buf, seen = query(seq)
+    return re.search(pattern, buf, re.S) if seen else None
+
+
+def mode_state(mode: int) -> Optional[int]:
+    """DECRQM value of a private mode, or None without a reply."""
+    m = reply_match(f"{CSI}?{mode}$p", rf"\x1b\[\?{mode};(\d)\$y")
+    return int(m.group(1)) if m else None
+
+
+def set_mode(mode: int, state: int) -> None:
+    """Apply a DECRQM value: 1 sets, 2 resets, anything else cannot be changed."""
+    if state in (1, 2):
+        out(f"{CSI}?{mode}{'h' if state == 1 else 'l'}")
+
+
+def current_font() -> Optional[str]:
+    m = reply_match(o50("?"), r"\x1b\]50;([^\x07\x1b]+)" + _END)
+    return m.group(1) if m else None
+
+
+def current_profile() -> Optional[str]:
+    m = reply_match(o1337("ReportVariable=" + b64("profileName")),
+                    r"\x1b\]1337;ReportVariable=([A-Za-z0-9+/=]+)" + _END)
+    if not m:
+        return None
+    try:
+        name = base64.b64decode(m.group(1)).decode("utf-8")
+    except ValueError:
+        return None
+    return name if name.isprintable() else None
+
+
+def current_cursor_style() -> Optional[str]:
+    m = reply_match(f"{DCS}$q q{ST}", r"\x1bP1\$r(\d+) q\x1b\\")
+    return m.group(1) if m else None
+
+
+def current_colour(n: int) -> Optional[str]:
+    m = reply_match(f"{OSC}{n};?{ST}", rf"\x1b\]{n};(rgb:[0-9a-fA-F/]+)" + _END)
+    return m.group(1) if m else None
+
+
+# --------------------------------------------------------------------------- #
+# saving and restoring terminal state
+# --------------------------------------------------------------------------- #
+# Private modes the script touches (or DECSTR may change), with their defaults.
+STATE_MODES = {1: 2, 7: 1, 25: 1, 1000: 2, 1004: 2, 1006: 2, 1049: 2, 2004: 2, 2026: 2}
+
+
+@dataclass
+class State:
+    modes: dict
+    cursor: Optional[str]
+    colours: dict
+    font: Optional[str]
+    profile: Optional[str]
+
+
+def save_state(with_profile: bool) -> State:
+    """Record what the terminal can report, and push the window title."""
+    state = State(modes={m: mode_state(m) for m in STATE_MODES},
+                  cursor=current_cursor_style(),
+                  colours={n: current_colour(n) for n in (10, 11, 12)},
+                  font=current_font(),
+                  profile=current_profile() if with_profile else None)
+    out(f"\r{CSI}2K{CSI}22;0t")   # clear anything a terminal printed for a query it does not know
+    return state
+
+
+def restore_state(state: State) -> None:
+    """Put back what save_state recorded. DECSTR first; never RIS (it would wipe the results)."""
+    out(f"{CSI}!p")
+    for mode, default in STATE_MODES.items():
+        want = state.modes.get(mode) or default
+        if mode == 1049:        # leaving a screen we are not on would move the cursor
+            now = mode_state(mode)
+            if now is None or now == want:
+                continue
+        set_mode(mode, want)
+    # Only send what differs, so that we do not turn a default into an explicit override.
+    if state.cursor is None:
+        out(f"{CSI}0 q")
+    elif current_cursor_style() != state.cursor:
+        out(f"{CSI}{state.cursor} q")
+    for n, colour in state.colours.items():
+        if colour and current_colour(n) != colour:
+            out(f"{OSC}{100 + n}{ST}")
+            if current_colour(n) != colour:
+                out(f"{OSC}{n};{colour}{ST}")
+    if state.font and current_font() != state.font:
+        out(o50(state.font))
+    if state.profile and current_profile() != state.profile:
+        out(o1337("SetProfile=" + state.profile))
+    out(f"{CSI}23;0t{CSI}0m\r{CSI}2K")
+    flush_input()
+
+
+def reset_terminal(hard: bool) -> None:
+    """--reset: back to the terminal's defaults, e.g. after a run that was killed."""
+    out(f"{o1337('EndCopy')}{o1337('RequestAttention=no')}{CSI}!p{CSI}<u")
+    for mode, default in STATE_MODES.items():
+        if mode != 1049:
+            set_mode(mode, default)
+    if sys.stdin.isatty() and mode_state(1049) == 1:
+        out(f"{CSI}?1049l")
+    out(f"{CSI}0m{ESC}(B{CSI}0 q{OSC}104{ST}{OSC}110{ST}{OSC}111{ST}{OSC}112{ST}\r{CSI}2K")
+    if hard:
+        out(f"{ESC}c")
 
 
 # --------------------------------------------------------------------------- #
@@ -665,13 +873,358 @@ reg("sixel", "graphics", "Sixel graphics",
     "DA1 parameter 4 advertises support.",
     "observed", visual(_sixel, "a solid red rectangle (about 40x18 pixels) under the cursor."))
 
+# ---- osc1337 --------------------------------------------------------------- #
+PROFILE: Optional[str] = None   # --profile
+_ITERM = "iTerm2 proprietary escape code (OSC 1337)."
+
+
+def _cellsize_judge(m, buf):
+    scale = f", scale {m.group(3)}" if m.group(3) else ""
+    return PASS, f"cell is {m.group(2)}x{m.group(1)} points{scale}"
+
+
+# iTerm2; also Konsole
+reg("osc1337_cellsize", "osc1337", "Report cell size", _ITERM,
+    o1337("ReportCellSize"),
+    "Terminal replies with the height and width of a cell in points, and on newer versions the scale.",
+    "automated", q_test(o1337("ReportCellSize"),
+                        r"\x1b\]1337;ReportCellSize=([\d.]+);([\d.]+)(?:;([\d.]+))?" + _END, _cellsize_judge),
+    reply="OSC 1337 ; ReportCellSize=height;width[;scale] ST")
+
+
+def _capabilities_judge(m, buf):
+    features = re.match(r"[A-Za-z0-9]*", m.group(1)).group(0)
+    codes = re.findall(r"[A-Z][a-z]*\d*", features)
+    note = " (F can mean focus reporting or file transfer)" if "F" in codes else ""
+    return PASS, f"features {' '.join(codes) or 'none'}{note}"
+
+
+# iTerm2
+reg("osc1337_capabilities", "osc1337", "Feature reporting", "iTerm2 feature reporting specification.",
+    o1337("Capabilities"),
+    "Terminal replies with a string of codes naming the features it supports.",
+    "automated", q_test(o1337("Capabilities"), r"\x1b\]1337;Capabilities=([^\x07\x1b]*)" + _END,
+                        _capabilities_judge),
+    reply="OSC 1337 ; Capabilities=features ST")
+
+
+def _variable_judge(m, buf):
+    try:
+        value = base64.b64decode(m.group(1))
+    except ValueError:
+        return FAIL, "reply value is not base64"
+    return PASS, f"variable reported ({len(value)} bytes; content not shown)"
+
+
+# iTerm2
+reg("osc1337_variable", "osc1337", "Report a session variable", _ITERM,
+    o1337("ReportVariable=" + b64("session.name")),
+    "Terminal replies with the value of the variable 'session.name', base64-encoded. It may ask you first, "
+    "or refuse. Only the length is shown.",
+    "automated", q_test(o1337("ReportVariable=" + b64("session.name")),
+                        r"\x1b\]1337;ReportVariable=([^\x07\x1b]*)" + _END, _variable_judge),
+    reply="OSC 1337 ; ReportVariable=base64 ST")
+
+
+def _unicode_version() -> Result:
+    widths = {}
+    out(o1337("UnicodeVersion=push"))
+    try:
+        for version in (8, 9):
+            out(o1337(f"UnicodeVersion={version}") + "\n")
+            buf, seen = query(f"\r{CSI}2K\U0001F44D{CSI}6n")
+            out(f"\r{CSI}2K")
+            m = re.search(r"\x1b\[(\d+);(\d+)R", buf)
+            if not seen:
+                return ERROR, "no DA1 end-marker"
+            if not m:
+                return UNSUPPORTED, "no cursor position report"
+            widths[version] = int(m.group(2)) - 1
+    finally:
+        out(o1337("UnicodeVersion=pop"))
+    detail = f"emoji is {widths[8]} cell(s) under Unicode 8, {widths[9]} under 9"
+    if (widths[8], widths[9]) == (1, 2):
+        return PASS, detail
+    return (UNSUPPORTED if widths[8] == widths[9] else FAIL), detail
+
+
+# iTerm2
+reg("osc1337_unicode_version", "osc1337", "Select the Unicode width tables", _ITERM,
+    f"{o1337('UnicodeVersion=push')} {o1337('UnicodeVersion=<8|9>')} ... {o1337('UnicodeVersion=pop')}",
+    "Emoji are 1 cell wide under Unicode 8 and 2 under Unicode 9. The script measures both and pops "
+    "the setting afterwards.",
+    "automated", _unicode_version, reply="CSI row ; col R")
+
+
+def _shapes(make: Callable[[int], str]):
+    def act():
+        out("\n")
+        for n, name in ((0, "block"), (1, "vertical bar"), (2, "underline")):
+            out(f"{make(n)}\r{CSI}2K  cursor shape: {name}")
+            time.sleep(1.2)
+        out("\n")
+    return act
+
+
+def _default_cursor():
+    out(f"{CSI}0 q")
+
+
+# iTerm2
+reg("osc1337_cursorshape", "osc1337", "Cursor shape", _ITERM,
+    o1337("CursorShape=<0|1|2>"),
+    "0 is a block, 1 a vertical bar, 2 an underline. The script restores the default cursor afterwards.",
+    "observed", visual(_shapes(lambda n: o1337(f"CursorShape={n}")),
+                       "the cursor changed from a block to a vertical bar to an underline.",
+                       cleanup=_default_cursor))
+
+
+def _setmark():
+    out(f"\n  >>> termseq mark is on this line <<<{o1337('SetMark')}\n")
+    out("".join(f"  filler line {i}\n" for i in range(1, _perf_size()[1] + 1)))
+
+
+# iTerm2; also VS Code
+reg("osc1337_setmark", "osc1337", "Set a mark", _ITERM,
+    o1337("SetMark"),
+    "Marks the current line so that you can jump back to it.",
+    "observed", visual(_setmark, "your terminal's 'jump to mark' binding returns to the '>>> termseq mark' line."))
+
+
+def _currentdir():
+    out(o1337(f"CurrentDir={tempfile.gettempdir()}") + f"\n  (reported cwd: {tempfile.gettempdir()})\n")
+
+
+# iTerm2; also VS Code
+reg("osc1337_currentdir", "osc1337", "Report working directory", _ITERM,
+    o1337("CurrentDir=<path>"),
+    "Like OSC 7. The script reports the temporary directory, then reports the real one again.",
+    "observed", visual(_currentdir, "a NEW tab or split starts in the directory shown above.",
+                       cleanup=lambda: out(o1337(f"CurrentDir={os.getcwd()}"))))
+
+
+def _remotehost():
+    who = f"{getpass.getuser()}@{os.uname().nodename}"
+    out(o1337(f"RemoteHost={who}") + f"\n  (reported: {who})\n")
+
+
+# iTerm2
+reg("osc1337_remotehost", "osc1337", "Report user and host", _ITERM,
+    o1337("RemoteHost=<user>@<host>"),
+    "The shell integration reports who and where it is. The script sends your real user and host name.",
+    "observed", visual(_remotehost, "the title, status bar or badge shows the user and host above "
+                                    "(skip if your terminal shows them nowhere)."))
+
+# iTerm2
+reg("osc1337_shellintegration", "osc1337", "Shell integration version", _ITERM,
+    o1337("ShellIntegrationVersion=9999;bash"),
+    "Announces the shell integration script. A high version is sent so no upgrade is offered.",
+    "observed", visual(lambda: out(o1337("ShellIntegrationVersion=9999;bash") + "\n  (sent)\n"),
+                       "no upgrade prompt and no stray text above (skip outside iTerm2)."))
+
+# iTerm2; also WezTerm
+reg("osc1337_uservar", "osc1337", "Set a user variable", _ITERM,
+    o1337("SetUserVar=termseq=<base64>"),
+    "Stores a variable that badges, titles or scripts can read. The script empties it afterwards.",
+    "observed", visual(lambda: out(o1337("SetUserVar=termseq=" + b64("termseq-var")) + "\n  (set)\n"),
+                       "the variable 'termseq' reads 'termseq-var', e.g. in a badge set to \\(user.termseq).",
+                       cleanup=lambda: out(o1337("SetUserVar=termseq="))))
+
+_NOTIFY_1337 = o1337(f"Notification=title={b64('termseq')};message={b64('OSC 1337 test')}")
+# iTerm2
+reg("osc1337_notify", "osc1337", "Desktop notification", _ITERM,
+    o1337("Notification=title=<base64>;message=<base64>"),
+    "Raises a desktop notification with a title and a message.",
+    "observed", visual(_notify(_NOTIFY_1337), "a desktop notification titled 'termseq' saying 'OSC 1337 test'."))
+
+
+def _attention(value: str):
+    def act():
+        countdown("Switch to another window:", 4)
+        out(o1337(f"RequestAttention={value}") + "\n  attention requested\n")
+    return act
+
+
+# iTerm2
+reg("osc1337_attention", "osc1337", "Request attention until focused", _ITERM,
+    o1337("RequestAttention=yes"),
+    "Bounces the Dock icon (or similar) until cancelled. The script cancels it afterwards.",
+    "observed", visual(_attention("yes"), "the Dock or taskbar kept asking for attention.",
+                       cleanup=lambda: out(o1337("RequestAttention=no"))))
+# iTerm2
+reg("osc1337_attention_once", "osc1337", "Request attention once", _ITERM,
+    o1337("RequestAttention=once"),
+    "Bounces the Dock icon (or similar) once.",
+    "observed", visual(_attention("once"), "a single bounce or flash in the Dock or taskbar."))
+# iTerm2
+reg("osc1337_fireworks", "osc1337", "Fireworks", _ITERM,
+    o1337("RequestAttention=fireworks"),
+    "Shows fireworks at the cursor.",
+    "observed", visual(lambda: out("\n  " + o1337("RequestAttention=fireworks")), "fireworks at the cursor."))
+
+# iTerm2
+reg("osc1337_copy", "osc1337", "Copy to clipboard", _ITERM,
+    o1337("Copy=:<base64>"),
+    "Puts the decoded text on the clipboard.",
+    "observed", visual(lambda: out("\n  " + o1337("Copy=:" + b64("termseq-copy")) + "sent 'termseq-copy'\n"),
+                       "pasting inserts 'termseq-copy'."))
+
+
+def _copyto():
+    out("\n")
+    try:
+        out(o1337("CopyToClipboard=") + "termseq-copyto\n")
+    finally:
+        out(o1337("EndCopy"))
+
+
+# iTerm2
+reg("osc1337_copyto", "osc1337", "Copy printed text to clipboard", _ITERM,
+    f"{o1337('CopyToClipboard=')} ... {o1337('EndCopy')}",
+    "Everything printed between the two sequences also goes to the clipboard.",
+    "observed", visual(_copyto, "pasting inserts 'termseq-copyto'."))
+
+
+def _download():
+    data = png()
+    out("\n" + o1337(f"File=inline=0;name={b64('termseq-test.png')};size={len(data)}:{b64(data)}") + "\n")
+
+
+# iTerm2
+reg("osc1337_download", "osc1337", "File download", _ITERM,
+    o1337("File=inline=0;name=<base64>;size=<n>:<base64 PNG>"),
+    "Saves the file instead of displaying it, usually in Downloads.",
+    "observed", visual(_download, "'termseq-test.png' appeared in your Downloads folder (delete it afterwards)."),
+    opt_in="persistent", leaves="a file in Downloads")
+
+
+def _multipart():
+    data = png()
+    payload = b64(data)
+    out("\n" + o1337(f"MultipartFile=inline=1;width=12;height=6;preserveAspectRatio=0;size={len(data)}"))
+    for i in range(0, len(payload), 200):
+        out(o1337("FilePart=" + payload[i:i + 200]))
+    out(o1337("FileEnd") + "\n" * 7)
+
+
+# iTerm2 3.5+; also Konsole, WezTerm
+reg("osc1337_multipart", "osc1337", "Inline image in several parts", "iTerm2 3.5.",
+    f"{o1337('MultipartFile=inline=1;...')} {o1337('FilePart=<base64>')} ... {o1337('FileEnd')}",
+    "The same transfer as iterm_image, split into short sequences.",
+    "observed", visual(_multipart, "a small gradient image about 12 cells wide."))
+
+# iTerm2
+reg("osc1337_annotation", "osc1337", "Annotation", _ITERM,
+    o1337("AddAnnotation=termseq note"),
+    "Attaches a note to the text at the cursor and opens it.",
+    "observed", visual(lambda: out("\n  " + o1337("AddAnnotation=termseq note") + "annotated text\n"),
+                       "an annotation window with 'termseq note'."))
+# iTerm2
+reg("osc1337_annotation_hidden", "osc1337", "Hidden annotation", _ITERM,
+    o1337("AddHiddenAnnotation=termseq note"),
+    "Attaches a note to the text at the cursor without opening it.",
+    "observed", visual(lambda: out("\n  " + o1337("AddHiddenAnnotation=termseq note") + "annotated text\n"),
+                       "'annotated text' is marked as annotated, and no window opened."))
+
+# iTerm2
+reg("osc1337_cursorline", "osc1337", "Highlight the cursor line", _ITERM,
+    o1337("HighlightCursorLine=<yes|no>"),
+    "Turns the cursor guide on. Afterwards the script turns it off, even if your profile had it on.",
+    "observed", visual(lambda: out("\n  " + o1337("HighlightCursorLine=yes")),
+                       "the line with the cursor is highlighted.",
+                       cleanup=lambda: out(o1337("HighlightCursorLine=no"))),
+    opt_in="persistent", leaves="the highlight stays off for the session, even if your profile had it on")
+
+# iTerm2
+reg("osc1337_setcolors", "osc1337", "Set a colour (tab)", _ITERM,
+    o1337("SetColors=tab=f00"),
+    "Changes one of the session's colours; this test uses the tab colour and restores the default.",
+    "observed", visual(lambda: out(o1337("SetColors=tab=f00") + "\n  (tab colour set)\n"), "the tab turned red.",
+                       cleanup=lambda: out(o1337("SetColors=tab=default"))))
+
+
+def _setprofile() -> Result:
+    if not PROFILE:
+        return SKIP, "pass --profile NAME to say which profile to switch to"
+    return visual(lambda: out(o1337("SetProfile=" + PROFILE) + f"\n  (switching to profile {PROFILE!r})\n"),
+                  f"the terminal now uses the profile {PROFILE!r}.")()
+
+
+# iTerm2
+reg("osc1337_setprofile", "osc1337", "Switch profile", _ITERM,
+    o1337("SetProfile=<name>"),
+    "Switches to the profile given with --profile. At the end of the run the script switches back if "
+    "the terminal reported the old profile's name.",
+    "observed", _setprofile, opt_in="persistent", leaves="the switched profile")
+
+# iTerm2
+reg("osc1337_openurl", "osc1337", "Open a URL", _ITERM,
+    o1337("OpenURL=:<base64 URL>"),
+    "Asks the terminal to open https://example.com; it should ask you for permission first.",
+    "observed", visual(lambda: out(o1337("OpenURL=:" + b64("https://example.com")) + "\n  (sent)\n"),
+                       "a permission prompt, and https://example.com opened once you allowed it."),
+    opt_in="persistent", leaves="a browser tab and history entry; possibly a saved permission")
+
+# ---- osc50 ----------------------------------------------------------------- #
+# xterm
+reg("osc50_font_query", "osc50", "Query the font", "xterm OSC 50. Disabled by the allowFontOps resource.",
+    o50("?"),
+    "Terminal replies with the current font.",
+    "automated", q_test(o50("?"), r"\x1b\]50;([^\x07\x1b]*)" + _END,
+                        lambda m, b: (PASS, f"font is {m.group(1)!r}")),
+    reply="OSC 50 ; font ST")
+
+
+def _font_test(act: Callable[[], None], expect: str) -> Callable[[], Result]:
+    def run() -> Result:
+        font = current_font()
+        if not font:
+            return SKIP, "current font cannot be queried, so it could not be restored; nothing changed"
+        return visual(act, expect, cleanup=lambda: out(o50(font)))()
+    return run
+
+
+def _font_menu():
+    out("\n")
+    for choice in ("#2", "#+", "#-"):
+        out(f"{o50(choice)}\r{CSI}2K  font menu entry {choice}")
+        time.sleep(1.5)
+    out("\n")
+
+
+# xterm
+reg("osc50_font_set", "osc50", "Set the font", "xterm OSC 50.",
+    o50("fixed"),
+    "For xterm. Changes the font to 'fixed', then restores the one that was queried.",
+    "observed", _font_test(lambda: out(o50("fixed") + "\n  (font set to 'fixed')\n"), "the font changed."))
+# xterm
+reg("osc50_font_menu", "osc50", "Pick a font menu entry", "xterm OSC 50 with '#'.",
+    f"{o50('#2')} {o50('#+')} {o50('#-')}",
+    "For xterm. Selects a font menu entry by position, then the next and previous ones.",
+    "observed", _font_test(_font_menu, "the font size stepped between menu entries."))
+# Konsole; older iTerm2. xterm reads it as a font name.
+reg("osc50_cursorshape", "osc50", "Cursor shape", "Konsole; also the old iTerm2 form of CursorShape.",
+    o50("CursorShape=<0|1|2>"),
+    "For Konsole (xterm reads this as a font name). 0 is a block, 1 a vertical bar, 2 an underline.",
+    "observed", visual(_shapes(lambda n: o50(f"CursorShape={n}")),
+                       "the cursor changed from a block to a vertical bar to an underline.",
+                       cleanup=_default_cursor))
+# Konsole. xterm reads it as a font name.
+reg("osc50_cursorcolor", "osc50", "Cursor colour", "Konsole.",
+    o50("CustomCursorColor=#ff0000"),
+    "For Konsole (xterm reads this as a font name). Sets the cursor colour, then resets it with OSC 112.",
+    "observed", visual(lambda: out(o50("CustomCursorColor=#ff0000") + "\n  "), "the cursor turned red.",
+                       cleanup=lambda: out(f"{OSC}112{ST}")))
+
 # ---- screen / legacy ------------------------------------------------------- #
 def _altscreen():
     out("\n  MAIN-SCREEN MARKER (should still be here afterwards)\n")
     time.sleep(0.5)
-    out(f"{CSI}?1049h{CSI}2J{CSI}H  ALTERNATE SCREEN - returning in 2 seconds")
-    time.sleep(2)
-    out(f"{CSI}?1049l")
+    try:
+        out(f"{CSI}?1049h{CSI}2J{CSI}H  ALTERNATE SCREEN - returning in 2 seconds")
+        time.sleep(2)
+    finally:
+        out(f"{CSI}?1049l")
 
 
 reg("altscreen", "screen", "Alternate screen buffer",
@@ -821,6 +1374,44 @@ reg("kitty_keyboard_query", "input", "Kitty keyboard protocol: support query",
                         lambda m, b: (PASS, f"supported, active flags = {m.group(1)}")),
     reply="CSI ? flags u")
 
+# ---- reset ----------------------------------------------------------------- #
+# Registered after every other default test: RIS usually clears the screen.
+def _reset_test(sequence: str, wanted: dict) -> Callable[[], Result]:
+    """Put each mode in `wanted` into the other state, reset, and check it went back."""
+    def run() -> Result:
+        before = {m: mode_state(m) for m in wanted}
+        if None in before.values():
+            return UNSUPPORTED, "no DECRQM reply, so the effect cannot be checked"
+        try:
+            for mode, state in wanted.items():
+                set_mode(mode, 3 - state)
+                if mode_state(mode) != 3 - state:
+                    return UNSUPPORTED, f"mode {mode} could not be changed, so nothing can be checked"
+            out(sequence)
+            kept = [m for m, state in wanted.items() if mode_state(m) != state]
+        finally:
+            for mode, state in before.items():
+                set_mode(mode, state)
+        if kept:
+            return FAIL, "not reset: mode " + ", ".join(map(str, kept))
+        return PASS, "reset mode " + ", ".join(map(str, wanted))
+    return run
+
+
+reg("decstr", "reset", "Soft terminal reset (DECSTR)",
+    "DEC VT220. xterm and most modern terminals implement it.",
+    f"{CSI}!p",
+    "Resets modes and attributes without clearing the screen. The script turns on application cursor "
+    "keys and hides the cursor, resets, and checks that both went back.",
+    "automated", _reset_test(f"{CSI}!p", {1: 2, 25: 1}), reply="CSI ? mode ; Ps $ y")
+
+reg("ris", "reset", "Full reset (RIS)",
+    "ECMA-48 RIS; DEC VT100.",
+    f"{ESC}c",
+    "Resets the whole terminal. USUALLY CLEARS THE SCREEN and may clear scrollback (use --log to keep "
+    "the output). The script turns on application cursor keys and bracketed paste first.",
+    "automated", _reset_test(f"{ESC}c", {1: 2, 2004: 2}), reply="CSI ? mode ; Ps $ y")
+
 # ---- perf (efficiency) ----------------------------------------------------- #
 # How long a terminal takes to process output. Each workload is generated
 # first (not timed), then written, followed by a DA1 request: a terminal
@@ -870,21 +1461,25 @@ def _perf_write(payload: bytes, setup: str, teardown: str) -> Optional[float]:
     fd = sys.stdout.fileno()
     with Cbreak():
         flush_input()
-        out(setup)
-        start = time.perf_counter()
-        view = memoryview(payload)
-        while view:
-            n = os.write(fd, view[:1 << 16])   # blocks while the terminal falls behind
-            view = view[n:]
-        os.write(fd, (CSI + "c").encode())
-        buf, deadline, took = "", start + PERF_TIMEOUT, None
-        while time.perf_counter() < deadline:
-            buf += read_some(min(1.0, deadline - time.perf_counter()))
-            if DA1_RE.search(buf):
-                took = time.perf_counter() - start
-                break
-        out(teardown)
-        flush_input()
+        try:
+            out(setup)
+            start = time.perf_counter()
+            view = memoryview(payload)
+            while view:
+                n = os.write(fd, view[:1 << 16])   # blocks while the terminal falls behind
+                view = view[n:]
+            os.write(fd, (CSI + "c").encode())
+            buf, deadline, took = "", start + PERF_TIMEOUT, None
+            while time.perf_counter() < deadline:
+                buf += read_some(min(1.0, deadline - time.perf_counter()))
+                if DA1_RE.search(buf):
+                    took = time.perf_counter() - start
+                    break
+            if isinstance(sys.stdout, Tee):   # after the timed part
+                sys.stdout.record_raw(payload + (CSI + "c").encode())
+        finally:
+            out(teardown)
+            flush_input()
         return took
 
 
@@ -1043,13 +1638,15 @@ reg("perf_latency", "perf", "Round-trip latency (DA1)",
     f"Sends DA1 {PERF_LATENCY_SAMPLES} times and times each reply: the floor for any query/response, and the baseline "
     "subtracted from the workloads below. Includes the PTY, any multiplexer, and (for VS Code) the "
     "extension host.",
-    "automated", _perf_latency_test, reply="CSI ? Ps ; ... c")
+    "automated", _perf_latency_test, reply="CSI ? Ps ; ... c",
+    opt_in="perf")
 
 reg("perf_ascii", "perf", "Throughput: plain text (cat a log)",
     "Measurement. Like `cat` of a large log file.",
     "<--perf-mib MiB of ASCII log lines, CR LF> CSI c",
     "Lines of plain ASCII words within the screen width, scrolling continuously. " + _PERF_NOTE,
-    "automated", perf_test(_perf_ascii_payload, scrolls=True), reply="CSI ? Ps ; ... c")
+    "automated", perf_test(_perf_ascii_payload, scrolls=True), reply="CSI ? Ps ; ... c",
+    opt_in="perf")
 
 reg("perf_unicode", "perf", "Throughput: Unicode text",
     "Measurement. Mixed scripts, wide characters, emoji and combining marks.",
@@ -1057,14 +1654,16 @@ reg("perf_unicode", "perf", "Throughput: Unicode text",
     "Lines mixing accented Latin, Greek, Cyrillic, CJK, Hangul, emoji (with skin tone and flag), "
     "combining marks and a Nerd Font glyph: exercises UTF-8 decoding, width lookup and grapheme "
     "clustering. " + _PERF_NOTE,
-    "automated", perf_test(_perf_unicode_payload, scrolls=True), reply="CSI ? Ps ; ... c")
+    "automated", perf_test(_perf_unicode_payload, scrolls=True), reply="CSI ? Ps ; ... c",
+    opt_in="perf")
 
 reg("perf_sgr", "perf", "Throughput: dense colour (SGR)",
     "Measurement. Like syntax-highlighted output, `ls --color`, compiler diagnostics.",
     "<--perf-mib MiB of lines with an SGR per word> CSI c",
     "Every word with its own 256-colour or truecolour foreground (some bold, italic, underlined, "
     "inverse), reset after it: exercises the CSI parser and style storage. " + _PERF_NOTE,
-    "automated", perf_test(_perf_sgr_payload, scrolls=True), reply="CSI ? Ps ; ... c")
+    "automated", perf_test(_perf_sgr_payload, scrolls=True), reply="CSI ? Ps ; ... c",
+    opt_in="perf")
 
 reg("perf_cursor", "perf", "Throughput: full-screen redraws (TUI)",
     "Measurement. Like htop, a dashboard, or an editor repainting.",
@@ -1072,7 +1671,8 @@ reg("perf_cursor", "perf", "Throughput: full-screen redraws (TUI)",
     "Repeated frames that move the cursor to every row and rewrite it with colours, in the alternate "
     "screen; no scrolling. " + _PERF_NOTE,
     "automated", perf_test(lambda c, r, g: _perf_frames(c, r, g, sync=False), scrolls=False),
-    reply="CSI ? Ps ; ... c")
+    reply="CSI ? Ps ; ... c",
+    opt_in="perf")
 
 reg("perf_sync", "perf", "Throughput: full-screen redraws, synchronized (mode 2026)",
     "Measurement. The same frames as perf_cursor, each wrapped in CSI ? 2026 h ... CSI ? 2026 l.",
@@ -1080,7 +1680,8 @@ reg("perf_sync", "perf", "Throughput: full-screen redraws, synchronized (mode 20
     "As perf_cursor, but each frame is a synchronized update: terminals that support mode 2026 may "
     "skip drawing intermediate states, so compare with perf_cursor. " + _PERF_NOTE,
     "automated", perf_test(lambda c, r, g: _perf_frames(c, r, g, sync=True), scrolls=False),
-    reply="CSI ? Ps ; ... c")
+    reply="CSI ? Ps ; ... c",
+    opt_in="perf")
 
 # --------------------------------------------------------------------------- #
 # CLI
@@ -1136,33 +1737,56 @@ def describe(t: T, i: int, n: int) -> None:
         wrap("reply:", t.reply)
     wrap("behavior:", t.behavior)
     wrap("test:", kinds[t.kind])
+    if t.opt_in:
+        wrap("opt-in:", f"{t.opt_in}" + (f"; can leave behind: {t.leaves}" if t.leaves else ""))
 
 
-def select_tests(names: List[str]) -> List[T]:
+def select_tests(names: List[str]) -> Tuple[List[T], List[str]]:
+    """The chosen tests, and the ids of opt-in tests that a group name left out."""
     by_id = {t.id: t for t in REGISTRY}
     groups = {}
     for t in REGISTRY:
         groups.setdefault(t.group, []).append(t)
     chosen: List[T] = []
+    left_out: List[T] = []
     for name in names:
         if name == "all":
             chosen += REGISTRY
+        elif name == "persistent":
+            chosen += [t for t in REGISTRY if t.opt_in == name]
         elif name in by_id:
             chosen.append(by_id[name])
         elif name in groups:
-            chosen += groups[name]
+            chosen += [t for t in groups[name] if t.opt_in in ("", name)]
+            left_out += [t for t in groups[name] if t.opt_in not in ("", name)]
         else:
             sys.exit(f"unknown test or group: {name!r} (try --list)")
-    return chosen
+    return chosen, [t.id for t in left_out if t not in chosen]
+
+
+def opt_in_help() -> str:
+    """The --help section on opt-in tests, built from the registry."""
+    perf = " ".join(t.id for t in REGISTRY if t.opt_in == "perf")
+    lines = ["opt-in tests (not run by default):",
+             "  perf         floods the terminal with output to time it",
+             textwrap.fill(perf, width=90, initial_indent="    ", subsequent_indent="    "),
+             "  persistent   can leave something behind"]
+    lines += [f"    {t.id:<22} {t.leaves}" for t in REGISTRY if t.opt_in == "persistent"]
+    return "\n".join(lines)
 
 
 def main() -> int:
-    global USE_COLOR, PERF_MIB, PERF_REPEAT, PERF_SCROLLBACK
+    global PERF_MIB, PERF_REPEAT, PERF_SCROLLBACK, PROFILE
     ap = argparse.ArgumentParser(description="Document and test terminal escape sequences.",
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog="examples:\n  termseq.py --list\n  termseq.py --mode info osc8 osc133\n"
-                                        "  termseq.py --mode exec identify width\n  termseq.py -m exec osc11 da1")
-    ap.add_argument("tests", nargs="*", help="test ids or group names, run in the order given (default: all)")
+                                        "  termseq.py --mode exec identify width\n  termseq.py -m exec osc11 da1\n"
+                                        "  termseq.py -m exec --log termseq.log\n"
+                                        "  termseq.py -m exec osc1337_setprofile --profile NAME\n\n"
+                                        + opt_in_help())
+    ap.add_argument("tests", nargs="*",
+                    help="test ids or group names, run in the order given; also 'all', 'perf' and 'persistent' "
+                         "(default: every test that is not opt-in)")
     ap.add_argument("-m", "--mode", choices=("info", "exec"), default="info",
                     help="info: describe only; exec: describe and run (default: info)")
     ap.add_argument("-l", "--list", action="store_true", help="list test ids and groups, then exit")
@@ -1170,6 +1794,14 @@ def main() -> int:
                     help="exec mode without prompts: run automated tests only; observed and interactive "
                          "tests are reported as SKIP (needs a person)")
     ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--profile", metavar="NAME", help="osc1337_setprofile: the profile to switch to")
+    ap.add_argument("--reset", nargs="?", const="soft", choices=("soft", "hard"),
+                    help="return the terminal to its default state and exit; 'hard' adds RIS, which "
+                         "usually clears the screen")
+    ap.add_argument("--log", metavar="FILE",
+                    help="append what the script prints to FILE, without control sequences other than SGR")
+    ap.add_argument("--raw-log", metavar="FILE",
+                    help="append every byte sent to the terminal to FILE; WARNING: 'cat FILE' replays it")
     ap.add_argument("--perf-mib", type=float, default=PERF_MIB, metavar="MIB",
                     help=f"perf tests: workload size in MiB (default {PERF_MIB:g})")
     ap.add_argument("--perf-repeat", type=int, default=PERF_REPEAT, metavar="N",
@@ -1179,6 +1811,43 @@ def main() -> int:
                          "instead of the alternate screen")
     args = ap.parse_args()
     PERF_MIB, PERF_REPEAT, PERF_SCROLLBACK = max(args.perf_mib, 0.01), max(args.perf_repeat, 1), args.perf_scrollback
+    if args.profile is not None and not args.profile.isprintable():
+        ap.error("--profile must not contain control characters")
+    PROFILE = args.profile
+    if args.log and args.raw_log and os.path.realpath(args.log) == os.path.realpath(args.raw_log):
+        ap.error("--log and --raw-log must name different files")
+
+    if not (args.log or args.raw_log):
+        return run_cli(args)
+    log = raw = None
+    stdout = sys.stdout
+    try:
+        try:
+            if args.log:
+                log = open(args.log, "a", encoding="utf-8", errors="replace")
+                log.write(f"=== termseq {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  "
+                          f"{clean_for_log(' '.join(sys.argv[1:]), False)}\n")
+            if args.raw_log:
+                raw = open(args.raw_log, "a", encoding="utf-8", errors="replace", newline="")
+        except OSError as e:
+            ap.error(f"cannot open log: {e}")
+        sys.stdout = Tee(stdout, log, raw, keep_sgr=not args.no_color)
+        return run_cli(args)
+    finally:
+        sys.stdout = stdout
+        for f in (log, raw):
+            if f:
+                f.close()
+
+
+def run_cli(args) -> int:
+    global USE_COLOR
+    if args.reset:
+        if not sys.stdout.isatty():
+            sys.exit("--reset needs a terminal on stdout")
+        reset_terminal(hard=args.reset == "hard")
+        print(f"terminal reset ({args.reset})")
+        return 0
 
     USE_COLOR = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
 
@@ -1188,11 +1857,16 @@ def main() -> int:
             if t.group != cur:
                 cur = t.group
                 print(paint(f"\n{cur}", "1"))
-            print(f"  {t.id:<22} {t.kind:<12} {t.title}")
+            mark = f"  ({t.opt_in})" if t.opt_in else ""
+            print(f"  {t.id:<26} {t.kind:<12} {t.title}{mark}")
         return 0
 
-    # The perf group floods the terminal with megabytes: only when asked for.
-    tests = select_tests(args.tests) if args.tests else [t for t in REGISTRY if t.group != "perf"]
+    if args.tests:
+        tests, left_out = select_tests(args.tests)
+        if left_out:
+            print(f"note: opt-in tests not included: {' '.join(left_out)}\n")
+    else:
+        tests = [t for t in REGISTRY if not t.opt_in]
     execute = args.mode == "exec"
 
     if execute:
@@ -1203,32 +1877,39 @@ def main() -> int:
                         "terminal, and some sequences will be intercepted.\n", "33"))
 
     results: List[Tuple[str, str, str]] = []
-    for i, t in enumerate(tests, 1):
-        describe(t, i, len(tests))
-        if execute and args.unattended and t.kind != "automated":
-            status, detail = SKIP, f"needs a person ({t.kind}); skipped in unattended mode"
-            print("  " + paint(f"{'result:':<9} {status}", _COL[status]) + f" - {detail}")
-            results.append((t.id, status, detail))
-        elif execute:
-            print(f"  {'running:':<9} ...")
-            try:
-                status, detail = t.run()
-                while t.kind == "interactive" and status in (SKIP, FAIL) and \
-                        offer_retry(f"Nothing usable detected ({status.lower()})."):
-                    print(f"  {'running:':<9} ... (retry)")
+    state = save_state(any(t.id == "osc1337_setprofile" for t in tests)) if execute else None
+    try:
+        for i, t in enumerate(tests, 1):
+            describe(t, i, len(tests))
+            if execute and args.unattended and t.kind != "automated":
+                status, detail = SKIP, f"needs a person ({t.kind}); skipped in unattended mode"
+                print("  " + paint(f"{'result:':<9} {status}", _COL[status]) + f" - {detail}")
+                results.append((t.id, status, detail))
+            elif execute:
+                print(f"  {'running:':<9} ...")
+                try:
                     status, detail = t.run()
-            except Exception as e:  # keep going; one broken test shouldn't end the session
-                status, detail = ERROR, f"{type(e).__name__}: {e}"
-            finally:
-                flush_input()
-            print("  " + paint(f"{'result:':<9} {status}", _COL[status]) + f" - {detail}")
-            results.append((t.id, status, detail))
-        print()
+                    while t.kind == "interactive" and status in (SKIP, FAIL) and \
+                            offer_retry(f"Nothing usable detected ({status.lower()})."):
+                        print(f"  {'running:':<9} ... (retry)")
+                        status, detail = t.run()
+                except Exception as e:  # keep going; one broken test shouldn't end the session
+                    status, detail = ERROR, f"{type(e).__name__}: {e}"
+                finally:
+                    flush_input()
+                print("  " + paint(f"{'result:':<9} {status}", _COL[status]) + f" - {detail}")
+                results.append((t.id, status, detail))
+            print()
+    finally:
+        if state:
+            restore_state(state)
+            if PROFILE and state.profile is None and any(t.id == "osc1337_setprofile" for t in tests):
+                print("note: the terminal did not report the old profile; switch back by hand\n")
 
     if execute:
         print(paint("summary", "1"))
         for tid, status, detail in results:
-            print(f"  {paint(f'{status:<12}', _COL[status])} {tid:<22} {detail}")
+            print(f"  {paint(f'{status:<12}', _COL[status])} {tid:<26} {detail}")
         counts = {s: sum(1 for _, x, _ in results if x == s) for s in _COL}
         print("\n  " + ", ".join(f"{n} {s.lower()}" for s, n in counts.items() if n))
         return 1 if counts[FAIL] or counts[ERROR] else 0
@@ -1239,7 +1920,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        out(f"{CSI}?1004l{CSI}?1006l{CSI}?1000l{CSI}?2004l{CSI}<u{CSI}0 q{CSI}0m{CSI}?2026l{CSI}?1049l{CSI}?25h\n")
+        out("\n")   # tests and main() have already restored the terminal on the way out
         sys.exit(130)
 
 

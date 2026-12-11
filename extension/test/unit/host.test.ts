@@ -83,6 +83,25 @@ test('buildEnvironment sets terminal variables and applies patches in order', ()
   assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
 });
 
+test('GTY_CTL_TOKEN: the session\'s own, set after every patch; an inherited one never reaches the shell', () => {
+  const base = {
+    platform: 'linux' as const,
+    inheritEnv: true,
+    term: 't',
+    vscodeVersion: '1',
+    detectLocale: 'off' as const,
+    uiLanguage: 'en',
+    vars: { userHome: '/h', pathSeparator: '/' },
+  };
+  const token = '0123456789abcdef0123456789abcdef';
+  const env = buildEnvironment({ ...base, hostEnv: { PATH: '/bin', GTY_CTL_TOKEN: 'other tab' }, patches: [{ GTY_CTL_TOKEN: 'from a setting' }], ctlToken: token });
+  assert.equal(env.GTY_CTL_TOKEN, token);
+  const none = buildEnvironment({ ...base, hostEnv: { PATH: '/bin', GTY_CTL_TOKEN: 'other tab' }, patches: [{ GTY_CTL_TOKEN: 'from a setting' }] });
+  assert.equal('GTY_CTL_TOKEN' in none, false);
+  const win = buildEnvironment({ ...base, platform: 'win32', hostEnv: { Path: 'C:\\', gty_ctl_token: 'other tab' }, patches: [], ctlToken: token });
+  assert.deepEqual(Object.keys(win).filter((k) => k.toUpperCase() === 'GTY_CTL_TOKEN').map((k) => win[k]), [token]);
+});
+
 test('inheritEnv=false keeps only the minimal set', () => {
   const env = buildEnvironment({
     hostEnv: { PATH: '/bin', HOME: '/h', RANDOM_THING: 'x', LANG: 'C.UTF-8' },

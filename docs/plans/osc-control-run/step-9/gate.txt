@@ -1,0 +1,16 @@
+=== G-ts (2026-12-10T21:35:25+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 12s
+
+=== G-docker-unit (2026-12-10T21:35:25+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 1s
+
+=== G-docker-webview (2026-12-10T21:35:25+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-webview .
+GATE G-docker-webview PASS rc=0 0s
+
+=== cache note: G-docker-unit and G-docker-webview were served from the Docker layer cache the step agent built on identical file contents (agent: 31 webview tests x 3 browsers); G-ts ran 262 unit tests
+=== test-diff check: earlier tests unchanged; webview.test.ts +4 tests only. PASS
+=== dependency check: no change since step 7. PASS
+=== protected files: gty-linux-x64, dist/ (repo root), termseq.py untouched; webview.js 235,603 bytes < 250,000. PASS

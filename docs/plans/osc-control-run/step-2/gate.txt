@@ -1,0 +1,19 @@
+=== G-ts (2026-12-10T10:46:52+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 8s
+
+=== G-docker-unit (2026-12-10T10:46:52+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 3s
+
+=== G-docker-conf (2026-12-10T10:46:52+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-conformance .
+GATE G-docker-conf PASS rc=0 338s
+
+=== G-termseq (2026-12-10T10:46:52+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/sidecar && cargo build && cd ../extension && GTY_TERMSEQ=1 npm run test:conformance
+GATE G-termseq PASS rc=0 6s
+
+=== G-termseq detail: 'ok 31 - termseq.py in a gty session gives the expected results' (ran, not skipped); expected: cellsize/capabilities/variable/font_query PASS, unicode_version UNSUPPORTED
+=== test-diff check: no existing test file modified; no .skip/todo/#[ignore] added. PASS
+=== dependency check: package.json/lock and Cargo.* unchanged. PASS

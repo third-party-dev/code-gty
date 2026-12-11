@@ -1,0 +1,10 @@
+## git status --porcelain
+ M extension/scripts/build.mjs
+ M termseq.py
+?? docs/plans/
+?? gty-linux-x64
+
+## git diff --stat
+ extension/scripts/build.mjs |   2 +-
+ termseq.py                  | 809 ++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 746 insertions(+), 65 deletions(-)

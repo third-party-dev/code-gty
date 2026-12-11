@@ -1,0 +1,7 @@
+=== G-docs (2026-12-10T21:42:43+00:00)
+$ python3 scratchpad/gdocs.py app/README.md extension/README.md docs/protocol.md docs/plans/PLAN-termseq-osc1337-osc50.md  (relative links resolve; every codeGty.* setting/command in package.json)
+settings=26 commands=19 files=4
+G-docs PASS
+
+=== scope check: only the four .md files changed; docs/plans/PLAN-termseq-osc1337-osc50.md differs from its pre-step copy by one added line (§2 item 12), nothing else (D-10-1). No code or tests changed. PASS
+=== note: README.md (repo root, not changed by this step) has two broken links (PLAN.md, PLAN-redo.md) and names codeGty.engine; pre-existing, outside G-docs' scope

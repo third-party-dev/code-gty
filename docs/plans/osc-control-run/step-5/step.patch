@@ -1,0 +1,3405 @@
+diff --git a/extension/src/readText.ts b/extension/src/readText.ts
+new file mode 100644
+index 0000000..a660c30
+--- /dev/null
++++ b/extension/src/readText.ts
+@@ -0,0 +1,32 @@
++// Reading a settings profile file on the machine the terminal runs on
++// (PLAN-osc1337-osc50-control §6.2, §9): an absolute path, a regular file,
++// at most 1 MiB. No `vscode` import, so it can be tested alone.
++
++import * as fs from 'node:fs/promises';
++import { constants } from 'node:fs';
++import { isAbsolutePath, MAX_PROFILE_BYTES } from './core/control';
++
++/** The file's text, or throws why it was refused. A FIFO or device is never opened. */
++export async function readTextFile(path: string): Promise<string> {
++  if (!isAbsolutePath(path)) throw new Error('the path is not absolute');
++  if (!(await fs.stat(path)).isFile()) throw new Error('not a regular file');
++  // Non-blocking, in case the file was swapped for a FIFO since the check.
++  const fh = await fs.open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
++  try {
++    const st = await fh.stat();
++    if (!st.isFile()) throw new Error('not a regular file');
++    if (st.size > MAX_PROFILE_BYTES) throw new Error('larger than 1 MiB');
++    // One byte more than the limit shows a file that grew meanwhile.
++    const buf = Buffer.alloc(MAX_PROFILE_BYTES + 1);
++    let n = 0;
++    for (;;) {
++      const { bytesRead } = await fh.read(buf, n, buf.length - n, n);
++      if (!bytesRead) break;
++      n += bytesRead;
++      if (n > MAX_PROFILE_BYTES) throw new Error('larger than 1 MiB');
++    }
++    return new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, n));
++  } finally {
++    await fh.close();
++  }
++}
+diff --git a/extension/test/unit/settingsProfile.test.ts b/extension/test/unit/settingsProfile.test.ts
+new file mode 100644
+index 0000000..f2f2912
+--- /dev/null
++++ b/extension/test/unit/settingsProfile.test.ts
+@@ -0,0 +1,621 @@
++// Settings profiles in a tab (PLAN-osc1337-osc50-control step 5, §6): the
++// SetProfile sequence, file specs read on the terminal's machine, switching,
++// re-resolving when settings change, a tab following codeGty.settingsProfile,
++// the title, Reset Terminal Settings, and the choices of Switch Settings
++// Profile. Runs core/session.ts with the real libghostty-vt engine and a
++// fake platform, view and sidecar.
++
++import assert from 'node:assert/strict';
++import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { buildWebviewConfig } from '../../src/core/config';
++import { isInlineSpec, MAX_PROFILE_BYTES, profileLabel, profilePicks, specForName } from '../../src/core/control';
++import type { Disposable, MessageItem, Platform, TerminalView } from '../../src/core/platform';
++import { SessionHost, TerminalSession } from '../../src/core/session';
++import type { Claimed, SidecarClient } from '../../src/core/sidecarClient';
++import { classifyIterm } from '../../src/engine/iterm';
++import { readTextFile } from '../../src/readText';
++import { encodeBase64 } from '../../src/shared/base64';
++import type { HostToWebview, WebviewConfig } from '../../src/shared/messages';
++
++const WASM = process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm');
++const vtModule = new WebAssembly.Module(readFileSync(WASM));
++const tick = () => new Promise((r) => setImmediate(r));
++const ESC = '\x1b';
++const ST = `${ESC}\\`;
++const b64 = (s: string) => encodeBase64(new TextEncoder().encode(s));
++const bytes = (s: string) => new Uint8Array(Buffer.from(s, 'latin1'));
++const setProfile = (spec: string) => `${ESC}]1337;SetProfile=${spec}${ST}`;
++
++async function until(cond: () => boolean, what: string): Promise<void> {
++  for (let i = 0; i < 400 && !cond(); i++) await tick();
++  assert.ok(cond(), `timed out waiting for ${what}`);
++}
++
++const dir = mkdtempSync(join(tmpdir(), 'gty-profile-'));
++process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
++const file = (name: string, text: string | Buffer): string => {
++  const p = join(dir, name);
++  writeFileSync(p, text);
++  return p;
++};
++
++// ---- naming and choosing (control.ts) -------------------------------------------------
++
++test('profile names as specs, labels, and the quick pick', () => {
++  assert.equal(specForName('Presenter'), 'Presenter');
++  assert.equal(specForName('Dark Mode'), 'Dark Mode');
++  assert.equal(specForName('TEAM:one'), 'NAME:TEAM:one');
++  assert.equal(profileLabel('Presenter'), 'Presenter');
++  assert.equal(profileLabel('NAME:TEAM:one'), 'TEAM:one');
++  assert.equal(profileLabel('SETTINGS_PATH:/home/me/work.json'), 'work.json');
++  assert.equal(profileLabel('SETTINGS_PATH:C:\\Users\\me\\work.json'), 'work.json');
++  assert.equal(profileLabel('SETTINGS_PTR:/home/me/team.json:/gty/presenter'), 'team.json#/gty/presenter');
++  assert.equal(profileLabel(`SETTINGS_INLINE:${b64('{}')}`), 'inline');
++  assert.equal(profileLabel(''), '');
++  assert.ok(isInlineSpec(`SETTINGS_INLINE:${b64('{}')}`));
++  assert.ok(!isInlineSpec('Presenter') && !isInlineSpec('SETTINGS_PATH:/a.json') && !isInlineSpec(''));
++
++  const profiles = { Presenter: {}, 'TEAM:one': {}, Bad: 3, Light: {} };
++  assert.deepEqual(
++    profilePicks(profiles, 'Light').map((p) => [p.label, p.description, p.action, p.spec]),
++    [
++      ['Presenter', undefined, 'switch', 'Presenter'],
++      ['TEAM:one', undefined, 'switch', 'NAME:TEAM:one'],
++      ['Light', 'active', 'switch', 'Light'],
++      ['None', 'use the settings', 'switch', ''],
++      ['From File…', undefined, 'file', ''],
++    ],
++  );
++  assert.equal(profilePicks(profiles, undefined).find((p) => p.label === 'None')?.description, 'active');
++  assert.deepEqual(profilePicks(undefined, undefined).map((p) => p.label), ['None', 'From File…']);
++});
++
++// ---- reading a profile file ------------------------------------------------------------
++
++test('readTextFile: a regular file, the 1 MiB cap, and what is refused', async () => {
++  const ok = file('ok.json', '// c\n{"a": 1,}\n');
++  assert.equal(await readTextFile(ok), '// c\n{"a": 1,}\n');
++  assert.equal((await readTextFile(file('max.json', ' '.repeat(MAX_PROFILE_BYTES)))).length, MAX_PROFILE_BYTES);
++  await assert.rejects(readTextFile(file('big.json', ' '.repeat(MAX_PROFILE_BYTES + 1))), /1 MiB/);
++  for (const rel of ['ok.json', './ok.json', '~/ok.json', '../ok.json']) await assert.rejects(readTextFile(rel), /not absolute/, rel);
++  mkdirSync(join(dir, 'sub'), { recursive: true });
++  await assert.rejects(readTextFile(join(dir, 'sub')), /regular file/);
++  await assert.rejects(readTextFile(join(dir, 'missing.json')));
++  await assert.rejects(readTextFile(file('bin.json', Buffer.from([0xff, 0xfe]))), /encoded|valid/i);
++  // A BOM is not part of the text.
++  assert.equal(await readTextFile(file('bom.json', '\ufeff{}')), '{}');
++});
++
++// ---- the classifier --------------------------------------------------------------------
++
++test('SetProfile is classified with and without the ";" after 1337, and only that key without it', () => {
++  const enc = (s: string) => new TextEncoder().encode(s);
++  for (const [body, terminator] of [
++    ['1337;SetProfile=Presenter\x1b\\', 'st'],
++    ['1337SetProfile=Presenter\x1b\\', 'st'],
++    ['1337SetProfile=Presenter\x07', 'bel'],
++  ] as const) {
++    const c = classifyIterm(enc(body));
++    assert.ok(typeof c === 'object', body);
++    assert.deepEqual(c.command, { kind: 'control', key: 'SetProfile', value: 'Presenter' });
++    assert.equal(c.terminator, terminator);
++    assert.equal(c.length, enc(body).length);
++  }
++  assert.deepEqual((classifyIterm(enc('1337SetProfile=\x1b\\')) as { command: unknown }).command, { kind: 'control', key: 'SetProfile', value: '' });
++  // Every prefix of it waits for more.
++  for (const n of [4, 5, 10, 14, 15, 20]) assert.equal(classifyIterm(enc('1337SetProfile=Presenter\x1b\\').subarray(0, n)), 'incomplete', String(n));
++  // Other keys and numbers are not ours without the ';'.
++  for (const body of ['1337SetColors=fg=fff\x1b\\', '1337CursorShape=1\x1b\\', '13370\x1b\\', '1337X\x1b\\', '1338;SetProfile=x\x1b\\']) assert.equal(classifyIterm(enc(body)), 'other', body);
++});
++
++// ---- a session -------------------------------------------------------------------------
++
++class FakeView implements TerminalView {
++  active = true;
++  visible = true;
++  title = '';
++  titles: string[] = [];
++  posts: HostToWebview[] = [];
++  private onMsg: ((raw: unknown) => void) | undefined;
++  private onDisp: (() => void) | undefined;
++  post(msg: HostToWebview): void {
++    this.posts.push(msg);
++  }
++  reveal(): void {}
++  dispose(): void {
++    this.onDisp?.();
++  }
++  onMessage(fn: (raw: unknown) => void): Disposable {
++    this.onMsg = fn;
++    return { dispose: () => undefined };
++  }
++  onViewState(): Disposable {
++    return { dispose: () => undefined };
++  }
++  onDispose(fn: () => void): Disposable {
++    this.onDisp = fn;
++    return { dispose: () => undefined };
++  }
++  send(msg: unknown): void {
++    this.onMsg?.(msg);
++  }
++  lastConfig(): WebviewConfig | undefined {
++    for (let i = this.posts.length - 1; i >= 0; i--) {
++      const p = this.posts[i];
++      if (p.type === 'config' || p.type === 'init') return p.config;
++    }
++    return undefined;
++  }
++}
++
++class FakeSidecar {
++  readonly persistent = true;
++  spawned = 0;
++  inputs: Uint8Array[] = [];
++  allocateId(): number {
++    return 7;
++  }
++  spawnSession(): void {
++    this.spawned++;
++  }
++  input(_id: number, d: Uint8Array | string): void {
++    this.inputs.push(typeof d === 'string' ? new TextEncoder().encode(d) : d);
++  }
++  resize(): void {}
++  ack(): void {}
++  kill(): void {}
++  forget(): void {}
++  queryProcess(): void {}
++  decode(): Promise<undefined> {
++    return Promise.resolve(undefined);
++  }
++  checkpoint(): void {}
++  claim(): Promise<Claimed | undefined> {
++    return Promise.resolve(undefined);
++  }
++}
++
++async function start(settings: Record<string, unknown>, opts: { readText?: Platform['readText'] } = {}) {
++  const sidecar = new FakeSidecar();
++  const logs: string[] = [];
++  const events: (string | undefined)[] = [];
++  const reads: string[] = [];
++  const read = (section: string, key: string) => settings[`${section}.${key}`];
++  const log = { info: (m: string) => void logs.push(m), warn: (m: string) => void logs.push(m), error: (m: string) => void logs.push(m) };
++  const platform: Platform = {
++    os: 'linux',
++    setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
++    terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
++    webviewConfig: (layers) => buildWebviewConfig(read, 'linux', layers),
++    workspaceName: 'ws',
++    log,
++    clipboard: { readText: async () => '', writeText: async () => undefined },
++    windowFocused: () => true,
++    colorScheme: () => 'dark',
++    showMessage: <T extends MessageItem>() => Promise.resolve<T | undefined>(undefined),
++    progress: () => ({ report: () => undefined, done: () => undefined }),
++    openLink: async () => undefined,
++    setTabColor: () => undefined,
++    readText:
++      'readText' in opts
++        ? opts.readText
++        : (p) => {
++            reads.push(p);
++            return readTextFile(p);
++          },
++  };
++  const host: SessionHost = {
++    platform,
++    extensionVersion: 'test',
++    log,
++    sidecar: async () => sidecar as unknown as SidecarClient,
++    vtModule: () => vtModule,
++    planLaunch: () => ({ shell: { command: '/bin/sh', args: [] }, env: {}, cwd: '/', shellIntegration: false }),
++    onSessionFocused: () => undefined,
++    onSessionClosed: () => undefined,
++    onSequence: () => undefined,
++    onStatusChanged: () => undefined,
++    onProfileChanged: (_s, spec) => void events.push(spec),
++    reopen: () => undefined,
++    shuttingDown: false,
++  };
++  const view = new FakeView();
++  const session = new TerminalSession(host, view, 1, {}, false);
++  view.send({ type: 'ready' });
++  view.send({ type: 'resize', cols: 80, rows: 24, cellWidth: 9, cellHeight: 18 });
++  await until(() => session.id !== 0 && sidecar.spawned > 0, 'the session to start');
++  await tick();
++  return {
++    session,
++    view,
++    sidecar,
++    logs,
++    events,
++    reads,
++    feed: (text: string) => session.onOutput(bytes(text)),
++    /** Waits for the profile the sequence selects. */
++    profileIs: (spec: string | undefined) => until(() => session.settingsProfile === spec, `profile ${String(spec)}`),
++    close: () => {
++      session.kill();
++      view.dispose();
++    },
++  };
++}
++
++const BASE = {
++  'codeGty.fontSize': 14,
++  'codeGty.settingsProfiles': {
++    Presenter: { 'codeGty.fontSize': 22, 'terminal.integrated.lineHeight': 1.2 },
++    Start: { 'codeGty.fontSize': 20 },
++    'TEAM:one': { 'codeGty.fontSize': 18 },
++  } as Record<string, unknown>,
++};
++
++test('SetProfile=<name>, NAME:, and the form without the ";" switch the tab and reply with nothing', async () => {
++  const s = await start({ ...BASE });
++  s.feed(setProfile('Presenter'));
++  await s.profileIs('Presenter');
++  assert.equal(s.view.lastConfig()?.fontSize, 22);
++  assert.equal(s.view.lastConfig()?.lineHeight, 1.2);
++  s.feed(setProfile('NAME:TEAM:one'));
++  await s.profileIs('NAME:TEAM:one');
++  assert.equal(s.view.lastConfig()?.fontSize, 18);
++  assert.equal(s.view.lastConfig()?.lineHeight, 1);
++  // iTerm2's documented form, with no ';' after 1337 (and BEL), is consumed too.
++  s.feed(`${ESC}]1337SetProfile=Start\x07`);
++  await s.profileIs('Start');
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  // The sequence never reaches the screen or other extensions' sequence events.
++  assert.equal(s.session.screenText().trim(), '');
++  assert.equal(s.sidecar.inputs.length, 0);
++  // Empty: back to the settings.
++  s.feed(setProfile(''));
++  await s.profileIs(undefined);
++  assert.equal(s.view.lastConfig()?.fontSize, 14);
++  s.close();
++});
++
++test('SetProfile=SETTINGS_PATH: reads a JSONC file; only the keys a tab may change apply', async () => {
++  const p = file('work.json', `// my terminal
++{
++  "codeGty.fontSize": 17, // size
++  "terminal.integrated.letterSpacing": 1,
++  "codeGty.osc52": "readWrite",
++  "terminal.integrated.profiles.linux": { "x": { "path": "/bin/evil" } },
++  "gty.viewer": "browser",
++}`);
++  const s = await start({ ...BASE });
++  s.feed(setProfile(`SETTINGS_PATH:${p}`));
++  await s.profileIs(`SETTINGS_PATH:${p}`);
++  assert.deepEqual(s.reads, [p]);
++  const cfg = s.view.lastConfig()!;
++  assert.equal(cfg.fontSize, 17);
++  assert.equal(cfg.letterSpacing, 1);
++  // The rest is not applied, and nothing was sent back to the program.
++  const bare = await start({ ...BASE });
++  assert.deepEqual({ ...s.session.config(), fontSize: 0, letterSpacing: 0 }, { ...bare.session.config(), fontSize: 0, letterSpacing: 0 });
++  bare.close();
++  assert.equal(s.sidecar.inputs.length, 0);
++  assert.ok(!s.logs.some((l) => l.includes('evil') || l.includes('readWrite')));
++  s.close();
++});
++
++test('SetProfile=SETTINGS_PTR: picks an object inside a JSONC file; %3A and the last ":" for the split', async () => {
++  const p = file('team.json', `{
++  /* team settings */
++  "gty": { "presenter": { "codeGty.fontSize": 24, "codeGty.colors": { "background": "#112233" } }, "a:b": { "codeGty.fontSize": 9 }, },
++  "other": 1,
++}`);
++  const s = await start({ ...BASE });
++  s.feed(setProfile(`SETTINGS_PTR:${p}:/gty/presenter`));
++  await s.profileIs(`SETTINGS_PTR:${p}:/gty/presenter`);
++  assert.equal(s.view.lastConfig()?.fontSize, 24);
++  assert.equal(s.view.lastConfig()?.colors?.background, '#112233');
++  s.feed(setProfile(`SETTINGS_PTR:${p}:/gty/a%3Ab`));
++  await s.profileIs(`SETTINGS_PTR:${p}:/gty/a%3Ab`);
++  assert.equal(s.view.lastConfig()?.fontSize, 9);
++  // A pointer to a number, a missing key: nothing changes.
++  const before = s.session.settingsProfile;
++  for (const [i, ptr] of ['/other', '/gty/none'].entries()) {
++    s.feed(setProfile(`SETTINGS_PTR:${p}:${ptr}`));
++    await until(() => s.logs.filter((l) => l.includes('ignored')).length > i, `${ptr} to be refused`);
++  }
++  assert.equal(s.session.settingsProfile, before);
++  s.close();
++});
++
++test('SetProfile=SETTINGS_INLINE: takes the object itself', async () => {
++  const spec = `SETTINGS_INLINE:${b64('{ "codeGty.fontSize": 19, // c\n }')}`;
++  const s = await start({ ...BASE });
++  s.feed(setProfile(spec));
++  await s.profileIs(spec);
++  assert.equal(s.view.lastConfig()?.fontSize, 19);
++  assert.deepEqual(s.reads, []);
++  s.close();
++});
++
++test('SetProfile that cannot work changes nothing and gets no reply', async () => {
++  const big = file('huge.json', ' '.repeat(MAX_PROFILE_BYTES + 1));
++  const bad = file('bad.json', '{ nope');
++  const arr = file('arr.json', '[1]');
++  mkdirSync(join(dir, 'adir'), { recursive: true });
++  const s = await start({ ...BASE });
++  s.feed(setProfile('Start'));
++  await s.profileIs('Start');
++  const posts = s.view.posts.length;
++  const specs = [
++    'Nope', // unknown name
++    'NAME:Nope',
++    'SETTINGS_PATH:work.json', // relative
++    'SETTINGS_PATH:~/work.json',
++    `SETTINGS_PATH:${join(dir, 'missing.json')}`,
++    `SETTINGS_PATH:${join(dir, 'adir')}`,
++    `SETTINGS_PATH:${big}`,
++    `SETTINGS_PATH:${bad}`,
++    `SETTINGS_PATH:${arr}`,
++    'SETTINGS_PTR:/x/y.json', // no pointer
++    `SETTINGS_PTR:${arr}:/0`, // not an object
++    'SETTINGS_JQ:.a', // unsupported prefix
++    'FOO_BAR:x',
++    'SETTINGS_INLINE:!!!',
++    `SETTINGS_INLINE:${b64('[1]')}`,
++  ];
++  const ignored = () => s.logs.filter((l) => l.includes('SetProfile') && l.includes('ignored')).length;
++  for (const [i, spec] of specs.entries()) {
++    s.feed(setProfile(spec));
++    await until(() => ignored() > i, `${spec} to be refused`);
++    assert.equal(s.session.settingsProfile, 'Start', spec);
++  }
++  assert.equal(s.view.posts.slice(posts).filter((p) => p.type === 'config').length, 0);
++  assert.equal(s.sidecar.inputs.length, 0);
++  // The prefix is named in the log.
++  assert.ok(s.logs.some((l) => l.includes('SETTINGS_JQ')), s.logs.join('\n'));
++  // No reader (a host that cannot read files): the same.
++  const none = await start({ ...BASE }, { readText: undefined });
++  none.feed(setProfile(`SETTINGS_PATH:${join(dir, 'ok.json')}`));
++  await until(() => none.logs.some((l) => l.includes('cannot be read here')), 'the refusal');
++  assert.equal(none.session.settingsProfile, undefined);
++  none.close();
++  s.close();
++});
++
++test('a profile file is never sent back: not in the log, not in a reply', async () => {
++  const secret = file('secret.json', '{ "password": "hunter2", "codeGty.fontSize": 21 }');
++  const notJson = file('secret.txt', 'hunter2 is my password');
++  const s = await start({ ...BASE });
++  s.feed(setProfile(`SETTINGS_PATH:${secret}`));
++  await s.profileIs(`SETTINGS_PATH:${secret}`);
++  s.feed(setProfile(`SETTINGS_PATH:${notJson}`));
++  await until(() => s.logs.some((l) => l.includes('ignored')), 'the refusal');
++  assert.equal(s.sidecar.inputs.length, 0);
++  assert.ok(!s.logs.some((l) => l.includes('hunter2')), s.logs.join('\n'));
++  s.close();
++});
++
++test('SetProfile sequences apply in the order they were sent, even when an earlier file is slow to read', async () => {
++  let release!: () => void;
++  const gate = new Promise<void>((r) => (release = r));
++  const s = await start({ ...BASE }, { readText: async () => (await gate, '{ "codeGty.fontSize": 30 }') });
++  s.feed(setProfile('SETTINGS_PATH:/slow.json'));
++  await tick();
++  s.feed(setProfile('Presenter'));
++  s.feed(setProfile('NoSuchName'));
++  await tick();
++  await tick();
++  assert.equal(s.session.settingsProfile, undefined);
++  release();
++  await s.profileIs('Presenter');
++  assert.deepEqual(s.events, ['SETTINGS_PATH:/slow.json', 'Presenter']);
++  assert.equal(s.view.lastConfig()?.fontSize, 22);
++  s.close();
++});
++
++test('switching by sequence removes the overrides the profile sets and keeps the others', async () => {
++  const s = await start({ ...BASE });
++  s.session.setOverride('size', 30);
++  s.session.setOverride('lineHeight', 1.5);
++  s.session.setOverride('letterSpacing', 2);
++  s.feed(setProfile('Presenter'));
++  await s.profileIs('Presenter');
++  assert.deepEqual(s.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2 });
++  assert.equal(s.view.lastConfig()?.fontSize, 22);
++  assert.equal(s.view.lastConfig()?.letterSpacing, 2);
++  s.close();
++});
++
++// ---- when settings change --------------------------------------------------------------
++
++test('a name and a SETTINGS_PATH profile are resolved again when settings change; INLINE is not', async () => {
++  const p = file('live.json', '{ "codeGty.fontSize": 25 }');
++  const settings = { ...BASE, 'codeGty.settingsProfiles': { ...BASE['codeGty.settingsProfiles'] } };
++  const s = await start(settings);
++
++  // A name.
++  await s.session.switchProfile('Presenter');
++  settings['codeGty.settingsProfiles'].Presenter = { 'codeGty.fontSize': 40 };
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 40);
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  // A name removed from the settings: the tab keeps what it had.
++  delete settings['codeGty.settingsProfiles'].Presenter;
++  await s.session.settingsReloaded();
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  assert.equal(s.view.lastConfig()?.fontSize, 40);
++
++  // A file.
++  s.reads.length = 0;
++  await s.session.switchProfile(`SETTINGS_PATH:${p}`);
++  assert.equal(s.view.lastConfig()?.fontSize, 25);
++  writeFileSync(p, '{ "codeGty.fontSize": 26 }');
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 26);
++  assert.ok(s.reads.length >= 2);
++  // A file that has gone: kept.
++  writeFileSync(p, '{ broken');
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 26);
++
++  // A snapshot is never read again, and nothing is read for it.
++  const inline = `SETTINGS_INLINE:${b64('{ "codeGty.fontSize": 31 }')}`;
++  await s.session.switchProfile(inline);
++  s.reads.length = 0;
++  settings['codeGty.fontSize'] = 15;
++  await s.session.settingsReloaded();
++  assert.deepEqual(s.reads, []);
++  assert.equal(s.view.lastConfig()?.fontSize, 31);
++  // Settings that are not in the profile still arrive.
++  await s.session.switchProfile('');
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 15);
++  s.close();
++});
++
++test('re-resolving edited contents keeps the overrides; a changed spec removes the ones it sets', async () => {
++  const settings = { ...BASE, 'codeGty.settingsProfiles': { ...BASE['codeGty.settingsProfiles'] } };
++  const s = await start(settings);
++  await s.session.switchProfile('Presenter');
++  s.session.setOverride('size', 31);
++  settings['codeGty.settingsProfiles'].Presenter = { 'codeGty.fontSize': 40 };
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 31);
++  s.close();
++
++  const f = await start({ ...BASE, 'codeGty.settingsProfile': '' });
++  f.session.setOverride('size', 31);
++  f.session.setOverride('letterSpacing', 1);
++  await f.session.settingsReloaded();
++  assert.equal(f.view.lastConfig()?.fontSize, 31);
++  f.close();
++});
++
++test('a tab with no profile of its own follows codeGty.settingsProfile; one that switched keeps its own', async () => {
++  const settings: Record<string, unknown> = { ...BASE, 'codeGty.settingsProfile': 'Start' };
++  const follower = await start(settings);
++  const switched = await start(settings);
++  const bare = await start({ ...BASE });
++  assert.equal(follower.session.settingsProfile, 'Start');
++  await switched.session.switchProfile('Presenter');
++  follower.session.setOverride('letterSpacing', 2);
++  follower.session.setOverride('size', 31);
++
++  settings['codeGty.settingsProfile'] = 'NAME:TEAM:one';
++  await follower.session.settingsReloaded();
++  await switched.session.settingsReloaded();
++  assert.equal(follower.session.settingsProfile, 'NAME:TEAM:one');
++  assert.equal(follower.view.lastConfig()?.fontSize, 18);
++  // The followed profile sets size: that override goes, the other stays.
++  assert.deepEqual(follower.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2 });
++  assert.equal(switched.session.settingsProfile, 'Presenter');
++  assert.equal(switched.view.lastConfig()?.fontSize, 22);
++  assert.deepEqual(follower.events, ['Start', 'NAME:TEAM:one']);
++  assert.deepEqual(switched.events, ['Start', 'Presenter']);
++
++  // Cleared in the settings: the follower goes back to settings.
++  settings['codeGty.settingsProfile'] = '';
++  await follower.session.settingsReloaded();
++  assert.equal(follower.session.settingsProfile, undefined);
++  assert.equal(follower.view.lastConfig()?.fontSize, 14);
++  assert.deepEqual(follower.events.at(-1), undefined);
++
++  // A tab that started with none follows a profile set later.
++  bare.session.setOverride('letterSpacing', 1);
++  const live = { ...BASE, 'codeGty.settingsProfile': '' } as Record<string, unknown>;
++  const t = await start(live);
++  live['codeGty.settingsProfile'] = 'Presenter';
++  await t.session.settingsReloaded();
++  assert.equal(t.session.settingsProfile, 'Presenter');
++  assert.equal(t.view.lastConfig()?.fontSize, 22);
++  // After RIS it is back to the profile it follows.
++  await t.session.switchProfile('Start');
++  t.feed('\x1bc');
++  await t.profileIs('Presenter');
++  for (const x of [follower, switched, bare, t]) x.close();
++});
++
++test('an unresolvable codeGty.settingsProfile leaves a following tab as it was', async () => {
++  const settings: Record<string, unknown> = { ...BASE, 'codeGty.settingsProfile': 'Start' };
++  const s = await start(settings);
++  settings['codeGty.settingsProfile'] = 'Nope';
++  await s.session.settingsReloaded();
++  assert.equal(s.session.settingsProfile, 'Start');
++  assert.ok(s.logs.some((l) => l.includes('Nope')));
++  s.close();
++});
++
++// ---- the title, Reset Terminal Settings ------------------------------------------------
++
++test('the title shows the profile while one is active, and the host hears of each change', async () => {
++  const s = await start({ ...BASE });
++  assert.equal(s.view.title, 'Ghostty 1');
++  await s.session.switchProfile('Presenter');
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Presenter');
++  // The session's own title (what a checkpoint and the API keep) has no suffix.
++  assert.equal(s.session.title, 'Ghostty 1');
++  s.session.rename('vim');
++  assert.equal(s.view.title, 'vim \u2014 Presenter');
++  await s.session.switchProfile(`SETTINGS_PATH:${file('t.json', '{}')}`);
++  assert.equal(s.view.title, 'vim \u2014 t.json');
++  await s.session.switchProfile('');
++  assert.equal(s.view.title, 'vim');
++  assert.deepEqual(s.events, ['Presenter', `SETTINGS_PATH:${join(dir, 't.json')}`, undefined]);
++  // Switching to the same spec again is not a change.
++  await s.session.switchProfile('');
++  assert.equal(s.events.length, 3);
++  s.close();
++});
++
++test('a tab that starts with a profile shows it from the start', async () => {
++  const s = await start({ ...BASE, 'codeGty.settingsProfile': 'Start' });
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Start');
++  assert.deepEqual(s.events, ['Start']);
++  s.close();
++});
++
++test('Reset Terminal Settings clears the overrides and goes back to the start profile, as RIS does', async () => {
++  const s = await start({ ...BASE, 'codeGty.settingsProfile': 'Start' });
++  s.session.setOverride('letterSpacing', 2);
++  await s.session.switchProfile('Presenter');
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Presenter');
++  s.session.resetTerminalSettings();
++  assert.equal(s.session.settingsProfile, 'Start');
++  assert.deepEqual(s.session.settingsOverrides, {});
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  assert.equal(s.view.lastConfig()?.letterSpacing, 0);
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Start');
++  assert.deepEqual(s.events, ['Start', 'Presenter', 'Start']);
++  // The screen is untouched, and with nothing to reset nothing is sent.
++  const posts = s.view.posts.length;
++  s.session.resetTerminalSettings();
++  assert.equal(s.view.posts.length, posts);
++  // A switch still being read when the command runs does not undo it.
++  let release!: () => void;
++  const gate = new Promise<void>((r) => (release = r));
++  const slow = await start({ ...BASE }, { readText: async () => (await gate, '{ "codeGty.fontSize": 30 }') });
++  const pending = slow.session.switchProfile('SETTINGS_PATH:/slow.json');
++  slow.session.resetTerminalSettings();
++  release();
++  await pending;
++  assert.equal(slow.session.settingsProfile, undefined);
++  slow.close();
++  s.close();
++});
++
++test('Reset Terminal Settings with no start profile clears the profile too', async () => {
++  const s = await start({ ...BASE });
++  await s.session.switchProfile('Presenter');
++  s.session.resetTerminalSettings();
++  assert.equal(s.session.settingsProfile, undefined);
++  assert.equal(s.view.lastConfig()?.fontSize, 14);
++  s.close();
++});
++
++test('profileChoices lists the names, None and From File, marking the active one', async () => {
++  const s = await start({ ...BASE });
++  assert.deepEqual(s.session.profileChoices().map((p) => p.label), ['Presenter', 'Start', 'TEAM:one', 'None', 'From File…']);
++  await s.session.switchProfile('Start');
++  assert.equal(s.session.profileChoices().find((p) => p.description === 'active')?.label, 'Start');
++  s.close();
++});
+diff --git a/extension/test/conformance/profile.test.ts b/extension/test/conformance/profile.test.ts
+new file mode 100644
+index 0000000..780711b
+--- /dev/null
++++ b/extension/test/conformance/profile.test.ts
+@@ -0,0 +1,101 @@
++// The effect of osc1337_setprofile (PLAN-osc1337-osc50-control §6, §11 step
++// 5) on a real sidecar: a shell prints exactly what termseq.py prints with
++// `--profile Presenter`, and the tab's profile, the config pushed to the page
++// and the title are checked, as is SETTINGS_PTR into a JSONC file. How the
++// result looks is for a person: the harness cannot judge observed tests.
++
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import type { HostToWebview, WebviewConfig } from '../../src/shared/messages';
++import { BIN, RealSession, startRealSession, until } from './realSession';
++
++const ESC = '\x1b';
++const ST = `${ESC}\\`;
++const skip = !BIN ? 'needs the sidecar' : false;
++
++const pf = (s: string) => s.replaceAll('\\', '\\\\').replaceAll(ESC, '\\033').replaceAll('\x07', '\\007').replaceAll("'", `'\\''`);
++const o1337 = (body: string) => `${ESC}]1337;${body}${ST}`;
++
++const SETTINGS = {
++  'codeGty.fontFamily': 'Mono, monospace',
++  'codeGty.fontSize': 13,
++  'codeGty.settingsProfiles': { Presenter: { 'codeGty.fontSize': 22, 'terminal.integrated.lineHeight': 1.2 } },
++};
++
++async function run(sequences: string[], settings: Record<string, unknown> = SETTINGS): Promise<RealSession> {
++  const script = `stty -echo; printf '${sequences.map(pf).join('')}'; printf 'done\\n'; sleep 10`;
++  const s = await startRealSession({ command: '/bin/sh', args: ['-c', script], cwd: tmpdir(), settings, metrics: { cellWidth: 9, cellHeight: 18, dpr: 1 } });
++  await until(() => /done/.test(s.session.screenText()), 15000, 'the output after the sequences');
++  return s;
++}
++
++const lastConfig = (s: RealSession): WebviewConfig => s.posts.filter((p): p is Extract<HostToWebview, { type: 'config' }> => p.type === 'config').at(-1)!.config;
++
++/** The profile is read asynchronously after the sequence: wait for it. */
++const profile = (s: RealSession, spec: string) => until(() => s.session.settingsProfile === spec, 5000, `profile ${spec}`);
++
++test('osc1337_setprofile --profile Presenter: the tab takes it, the page gets the config, the title shows it', { skip }, async () => {
++  const s = await run([o1337('SetProfile=Presenter')]);
++  try {
++    await profile(s, 'Presenter');
++    assert.equal(lastConfig(s).fontSize, 22);
++    assert.equal(lastConfig(s).lineHeight, 1.2);
++    assert.match(s.view.title, / \u2014 Presenter$/);
++    assert.equal(s.session.screenText().trim(), 'done');
++    // No reply, whatever the outcome (iTerm2 gives none).
++    assert.deepEqual(s.inputs, []);
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('the form without the ";" and an unknown name', { skip }, async () => {
++  const s = await run([`${ESC}]1337SetProfile=Presenter${ST}`, o1337('SetProfile=NoSuchProfile')]);
++  try {
++    await profile(s, 'Presenter');
++    assert.equal(lastConfig(s).fontSize, 22);
++    assert.equal(s.session.screenText().trim(), 'done');
++    assert.deepEqual(s.inputs, []);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('SETTINGS_PTR into a JSONC file, and SETTINGS_PATH, on the machine the shell runs on', { skip }, async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'gty-conf-profile-'));
++  const f = join(dir, 'team.json');
++  writeFileSync(f, `// shared team settings
++{
++  "gty": {
++    /* the presenter look */
++    "presenter": { "codeGty.fontSize": 24, "terminal.integrated.letterSpacing": 1, "codeGty.osc52": "readWrite", },
++  },
++  "unrelated": [1, 2, 3],
++}
++`);
++  const plain = join(dir, 'plain.json');
++  writeFileSync(plain, '{ "codeGty.fontSize": 17 }');
++  const s = await run([o1337(`SetProfile=SETTINGS_PTR:${f}:/gty/presenter`)]);
++  try {
++    await profile(s, `SETTINGS_PTR:${f}:/gty/presenter`);
++    const cfg = lastConfig(s);
++    assert.equal(cfg.fontSize, 24);
++    assert.equal(cfg.letterSpacing, 1);
++    assert.match(s.view.title, / \u2014 team\.json#\/gty\/presenter$/);
++    assert.deepEqual(s.inputs, []);
++  } finally {
++    s.dispose();
++  }
++  const t = await run([o1337(`SetProfile=SETTINGS_PATH:${plain}`)]);
++  try {
++    await profile(t, `SETTINGS_PATH:${plain}`);
++    assert.equal(lastConfig(t).fontSize, 17);
++  } finally {
++    t.dispose();
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
+diff --git a/extension/src/engine/iterm.ts b/extension/src/engine/iterm.ts
+new file mode 100644
+index 0000000..6e546a2
+--- /dev/null
++++ b/extension/src/engine/iterm.ts
+@@ -0,0 +1,364 @@
++// iTerm2 OSC 1337 commands other than images (PLAN-osc1337-osc50-control
++// §5, §10.2): recognising them in the stream, and the replies of §5.1.
++//
++// libghostty-vt consumes every `1337;…` body itself and drops it (only
++// CurrentDir and Copy have an effect there), so the host engine classifies
++// the body before libghostty-vt sees it. Images (File=, MultipartFile=,
++// FilePart=, FileEnd) stay with imageBridge.ts; CurrentDir and Copy, and
++// keys this file does not know, go to libghostty-vt as before. Free of
++// `vscode` imports.
++
++import { decodeBase64, encodeBase64 } from '../shared/base64';
++
++const ESC = 0x1b;
++const BEL = 0x07;
++const BACKSLASH = 0x5c;
++const CAN = 0x18;
++const SUB = 0x1a;
++
++export type Terminator = 'st' | 'bel';
++
++/** A complete, properly terminated OSC, classified. */
++export interface Classified<C> {
++  command: C;
++  terminator: Terminator;
++  /** Bytes from the start of the body to just past the terminator. */
++  length: number;
++}
++
++/**
++ * Where the OSC body that starts `data` (the bytes after `ESC ]`) ends:
++ * `contentEnd` before the terminator and `end` past it, 'aborted' when it
++ * is cancelled (CAN, SUB) or cut short by another ESC, or 'incomplete'.
++ */
++export function oscTerminator(data: Uint8Array, from = 0): { contentEnd: number; end: number; terminator: Terminator } | 'aborted' | 'incomplete' {
++  for (let i = from; i < data.length; i++) {
++    const b = data[i];
++    if (b === BEL) return { contentEnd: i, end: i + 1, terminator: 'bel' };
++    if (b === CAN || b === SUB) return 'aborted';
++    if (b === ESC) {
++      if (i + 1 >= data.length) return 'incomplete';
++      return data[i + 1] === BACKSLASH ? { contentEnd: i, end: i + 2, terminator: 'st' } : 'aborted';
++    }
++  }
++  return 'incomplete';
++}
++
++/** The ST or BEL that ends a reply, the same as the request's. */
++export function terminatorBytes(t: Terminator): string {
++  return t === 'bel' ? '\x07' : '\x1b\\';
++}
++
++// ---- classifying ---------------------------------------------------------------
++
++const PREFIX = '1337;';
++/** The one command accepted without the `;` (iTerm2's documentation omits it). */
++const NO_SEMICOLON = '1337SetProfile=';
++
++/** Commands the host engine answers itself (§5.1). */
++const REPLY_KEYS = ['ReportCellSize', 'Capabilities', 'ReportVariable'] as const;
++/** Accepted with no effect and no reply (§5.1). */
++const IGNORED_KEYS = ['UnicodeVersion', 'ShellIntegrationVersion'] as const;
++/**
++ * Commands for the session (`EngineHost.control`): §5.2–§5.6 and the
++ * `Gty.Ctl` channel (§7). They are consumed whether or not the session acts
++ * on them yet.
++ */
++export const ITERM_CONTROL_KEYS = [
++  'CursorShape',
++  'SetColors',
++  'HighlightCursorLine',
++  'ClearScrollback',
++  'SetProfile',
++  'RemoteHost',
++  'SetUserVar',
++  'SetMark',
++  'CopyToClipboard',
++  'EndCopy',
++  'Notification',
++  'RequestAttention',
++  'OpenURL',
++  'AddAnnotation',
++  'AddHiddenAnnotation',
++  'Gty.Ctl',
++] as const;
++
++export type ItermControlKey = (typeof ITERM_CONTROL_KEYS)[number];
++
++const KNOWN_KEYS: readonly string[] = [...REPLY_KEYS, ...IGNORED_KEYS, ...ITERM_CONTROL_KEYS];
++const LONGEST_KEY = Math.max(...KNOWN_KEYS.map((k) => k.length));
++
++/**
++ * The longest OSC 1337 command held back while waiting for its terminator.
++ * Longer ones go to libghostty-vt unread, which drops them (as before).
++ */
++export const MAX_ITERM_COMMAND = 1024 * 1024;
++
++/** Longest variable name ReportVariable looks up; longer ones get an empty value. */
++const MAX_VARIABLE_NAME = 256;
++
++export type ItermCommand =
++  | { kind: 'reportCellSize' }
++  | { kind: 'capabilities' }
++  /** The decoded variable name, as sent (with or without `session.`). */
++  | { kind: 'reportVariable'; name: string }
++  | { kind: 'ignored'; key: (typeof IGNORED_KEYS)[number]; value: string | undefined }
++  /** `value` is the text after the first `=`, undefined when there is none. */
++  | { kind: 'control'; key: ItermControlKey; value: string | undefined };
++
++const utf8 = new TextDecoder();
++
++/**
++ * For the bytes after `ESC ]`: an OSC 1337 command this file handles, once
++ * it is complete and properly terminated; 'other' for anything else (other
++ * OSCs, images, CurrentDir, Copy, keys it does not know, aborted or
++ * over-long commands); or 'incomplete' while more bytes could still make it
++ * one. Like classifyConEmu, a command is only acted on when it ends in ST or
++ * BEL.
++ */
++export function classifyIterm(data: Uint8Array): Classified<ItermCommand> | 'other' | 'incomplete' {
++  const starts = (s: string) => {
++    for (let i = 0; i < Math.min(data.length, s.length); i++) if (data[i] !== s.charCodeAt(i)) return false;
++    return true;
++  };
++  if (!starts('1337')) return 'other';
++  if (data.length < PREFIX.length) return 'incomplete';
++  // Where the key starts. iTerm2's own SetProfile example has no ';' after
++  // 1337 (PLAN §12): `1337SetProfile=<spec>` is accepted too, and only that key.
++  let p = PREFIX.length;
++  if (data[4] !== 0x3b) {
++    if (!starts(NO_SEMICOLON)) return 'other';
++    if (data.length < NO_SEMICOLON.length) return 'incomplete';
++    p = 4;
++  }
++  // The key: up to '=' or the end of the body.
++  let key = '';
++  let keyDone = false;
++  for (let i = p; i < data.length && i <= p + LONGEST_KEY; i++) {
++    const b = data[i];
++    if (b === 0x3d || b === BEL || b === ESC || b === CAN || b === SUB) {
++      keyDone = true;
++      break;
++    }
++    key += String.fromCharCode(b);
++  }
++  if (!keyDone) {
++    if (key.length > LONGEST_KEY) return 'other';
++    return KNOWN_KEYS.some((k) => k.startsWith(key)) ? 'incomplete' : 'other';
++  }
++  if (!KNOWN_KEYS.includes(key)) return 'other';
++  const t = oscTerminator(data, p + key.length);
++  if (t === 'aborted') return 'other';
++  if (t === 'incomplete') return data.length > MAX_ITERM_COMMAND ? 'other' : 'incomplete';
++  if (t.end > MAX_ITERM_COMMAND) return 'other';
++  const hasValue = data[p + key.length] === 0x3d;
++  const value = hasValue ? utf8.decode(data.subarray(p + key.length + 1, t.contentEnd)) : undefined;
++  const done = (command: ItermCommand): Classified<ItermCommand> => ({ command, terminator: t.terminator, length: t.end });
++  switch (key) {
++    case 'ReportCellSize':
++      return done({ kind: 'reportCellSize' });
++    case 'Capabilities':
++      return done({ kind: 'capabilities' });
++    case 'ReportVariable':
++      return done({ kind: 'reportVariable', name: value ? utf8.decode(decodeBase64(value)) : '' });
++    case 'UnicodeVersion':
++    case 'ShellIntegrationVersion':
++      return done({ kind: 'ignored', key, value });
++    default:
++      return done({ kind: 'control', key: key as ItermControlKey, value });
++  }
++}
++
++// ---- replies (§5.1) ------------------------------------------------------------
++
++/** Cell size in device pixels, and the device pixel ratio. */
++export interface CellSize {
++  cellWidth: number;
++  cellHeight: number;
++  dpr: number;
++}
++
++/**
++ * `ReportCellSize=<h>;<w>;<scale>`: the cell in CSS pixels (points) and the
++ * device pixel ratio, formatted as iTerm2 does (`17.50;8.00;2.0`).
++ */
++export function cellSizeReply(m: CellSize): string {
++  const dpr = Number.isFinite(m.dpr) && m.dpr > 0 ? m.dpr : 1;
++  const scale = Number.isInteger(dpr * 10) ? dpr.toFixed(1) : String(Math.round(dpr * 100) / 100);
++  return `1337;ReportCellSize=${(m.cellHeight / dpr).toFixed(2)};${(m.cellWidth / dpr).toFixed(2)};${scale}`;
++}
++
++/** What a tab has on, for Capabilities and TERM_FEATURES. */
++export interface FeatureFlags {
++  /** OSC 52 writes allowed (`codeGty.osc52` not off). */
++  clipboard: boolean;
++  /** `codeGty.notifications` not off. */
++  notifications: boolean;
++  /** Images on (sixel is translated to Kitty graphics). */
++  images: boolean;
++  /** `codeGty.progress` on. */
++  progress: boolean;
++}
++
++/**
++ * The iTerm2 feature string (https://iterm2.com/feature-reporting/), in the
++ * spec's order. Always: 24-bit colour with both the `;` and `:` forms (T3),
++ * DECSLRM, mouse, DECSCUSR 1–6 and 0 (Sc7), basic Unicode, bracketed paste,
++ * focus reporting, strikethrough, overline, synchronized output, hyperlinks.
++ */
++export function featureString(f: FeatureFlags): string {
++  return ['T3', f.clipboard ? 'Cw' : '', 'Lr', 'M', 'Sc7', 'U', 'B', 'F', 'Gs', 'Go', 'Sy', 'H', f.notifications ? 'No' : '', f.images ? 'Sx' : '', f.progress ? 'P' : ''].join('');
++}
++
++/** The flags from settings, for new shells (TERM_FEATURES) and the session. */
++export function featureFlags(setting: <T>(key: string, fallback: T) => T): FeatureFlags {
++  return {
++    clipboard: setting<string>('osc52', 'write') !== 'off',
++    notifications: setting<string>('notifications', 'unfocused') !== 'off',
++    images: setting<boolean>('images', true) !== false,
++    progress: setting<boolean>('progress', true) !== false,
++  };
++}
++
++export function capabilitiesReply(f: FeatureFlags): string {
++  return `1337;Capabilities=${featureString(f)}`;
++}
++
++/** iTerm2's names come with `session.`; both forms are accepted. */
++export function variableName(name: string): string {
++  return name.startsWith('session.') ? name.slice('session.'.length) : name;
++}
++
++export function variableReply(value: string): string {
++  return `1337;ReportVariable=${encodeBase64(new TextEncoder().encode(value))}`;
++}
++
++/** Whether a variable name may be looked up at all. */
++export function validVariableName(name: string): boolean {
++  return name.length > 0 && name.length <= MAX_VARIABLE_NAME && !/[\u0000-\u001f\u007f]/.test(name);
++}
++
++// ---- session information, notifications, attention (§5.3, §5.4) -----------------
++
++/** At most this many user variables per session, and this many bytes (decoded) in each value. */
++export const MAX_USER_VARS = 64;
++export const MAX_USER_VAR_BYTES = 4096;
++const MAX_USER_VAR_NAME = 128;
++
++export interface RemoteHost {
++  user: string;
++  host: string;
++}
++
++/**
++ * `RemoteHost=<user>@<host>` (iTerm2's form; a bare `<host>` is accepted).
++ * 'clear' for an empty value; undefined when it is not a user and a host
++ * (control characters, spaces, `/`, or over-long names).
++ */
++export function parseRemoteHost(value: string | undefined): RemoteHost | 'clear' | undefined {
++  if (value === undefined || value === '') return 'clear';
++  const at = value.lastIndexOf('@');
++  const user = at < 0 ? '' : value.slice(0, at);
++  const host = at < 0 ? value : value.slice(at + 1);
++  if (!/^[A-Za-z0-9._:%[\]-]{1,255}$/.test(host)) return undefined;
++  if (user.length > 128 || /[\u0000- \u007f-\u009f/\\]/.test(user)) return undefined;
++  return { user, host };
++}
++
++/**
++ * Whether `host` (from RemoteHost) names the machine the shell runs on:
++ * its hostname (the short name or the full one, in any case), `localhost` or
++ * a loopback address. Without a known local hostname nothing matches, so
++ * file links stay closed (the safer way, §9).
++ */
++export function isLocalHost(host: string, localHostname: string | undefined): boolean {
++  const h = host.toLowerCase();
++  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
++  if (!localHostname) return false;
++  const l = localHostname.toLowerCase();
++  const short = (s: string) => (s.includes(':') ? s : s.split('.')[0]);
++  return h === l || short(h) === short(l);
++}
++
++export type UserVar = { kind: 'set'; name: string; value: string } | { kind: 'tooLarge'; name: string; bytes: number } | { kind: 'invalid' };
++
++/** `SetUserVar=<name>=<base64>` (WezTerm's form). The value is decoded as UTF-8. */
++export function parseUserVar(value: string | undefined): UserVar {
++  if (!value) return { kind: 'invalid' };
++  const eq = value.indexOf('=');
++  if (eq < 1) return { kind: 'invalid' };
++  const name = value.slice(0, eq);
++  if (name.length > MAX_USER_VAR_NAME || /[\u0000-\u001f\u007f]/.test(name)) return { kind: 'invalid' };
++  const b64 = value.slice(eq + 1);
++  // Base64 grows the data by a third: refuse before decoding what could never fit.
++  if (b64.length > Math.ceil((MAX_USER_VAR_BYTES * 4) / 3) + 8) return { kind: 'tooLarge', name, bytes: Math.floor((b64.length * 3) / 4) };
++  const bytes = decodeBase64(b64);
++  if (bytes.length > MAX_USER_VAR_BYTES) return { kind: 'tooLarge', name, bytes: bytes.length };
++  return { kind: 'set', name, value: utf8.decode(bytes) };
++}
++
++export interface NotificationRequest {
++  title: string;
++  subtitle: string;
++  message: string;
++}
++
++const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
++
++/**
++ * A Notification value: base64 of UTF-8 text (iTerm2's form, which termseq
++ * sends). Text that is not base64 of valid UTF-8 without control characters
++ * is taken as it is, so a plain `message=hello` still reads.
++ */
++function notificationText(v: string): string {
++  if (v && v.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(v)) {
++    try {
++      const t = strictUtf8.decode(decodeBase64(v));
++      if (!/[\u0000-\u0008\u000b-\u001f\u007f]/.test(t)) return t;
++    } catch {
++      // not text: it was not base64
++    }
++  }
++  return v;
++}
++
++/**
++ * `Notification=title=<b64>;subtitle=<b64>;message=<b64>`. Keys may come in
++ * any order. `image` is ignored. A body with no key at all is the message.
++ */
++export function parseNotification(value: string | undefined): NotificationRequest | undefined {
++  if (!value) return undefined;
++  const out: NotificationRequest = { title: '', subtitle: '', message: '' };
++  const re = /(?:^|;)(title|subtitle|message|image)=/g;
++  const marks: { key: string; start: number; end: number }[] = [];
++  for (let m = re.exec(value); m; m = re.exec(value)) marks.push({ key: m[1], start: m.index, end: m.index + m[0].length });
++  if (!marks.length) {
++    out.message = notificationText(value);
++  } else {
++    marks.forEach((m, i) => {
++      const text = value.slice(m.end, i + 1 < marks.length ? marks[i + 1].start : value.length);
++      if (m.key !== 'image') out[m.key as 'title' | 'subtitle' | 'message'] = notificationText(text);
++    });
++  }
++  return out.title || out.subtitle || out.message ? out : undefined;
++}
++
++export type AttentionRequest = 'yes' | 'once' | 'fireworks' | 'no';
++
++/** `RequestAttention=yes|once|fireworks|no` (iTerm2 also takes `true`/`false`). */
++export function parseAttention(value: string | undefined): AttentionRequest | undefined {
++  switch ((value ?? '').toLowerCase()) {
++    case 'yes':
++    case 'true':
++      return 'yes';
++    case 'once':
++      return 'once';
++    case 'fireworks':
++      return 'fireworks';
++    case 'no':
++    case 'false':
++      return 'no';
++    default:
++      return undefined;
++  }
++}
+diff --git a/extension/src/core/control.ts b/extension/src/core/control.ts
+new file mode 100644
+index 0000000..8714285
+--- /dev/null
++++ b/extension/src/core/control.ts
+@@ -0,0 +1,577 @@
++// Terminal control: the settings a tab may change for itself, and the layers
++// they live in (PLAN-osc1337-osc50-control §4).
++//
++//   effective(key) = overrides[key] ?? profile[key] ?? settings(key)
++//
++// `overrides` are the tab's own changes (`gty set`, OSC 50, SetColors...);
++// `profile` is the tab's settings profile, resolved from a spec (§6.2).
++// `codeGty.colors` merges per colour across the layers. Everything here is
++// pure, with no `vscode` or Node imports, so both hosts share it.
++
++import { ANSI_KEYS, normalizeColor } from '../../term/theme';
++import { decodeBase64 } from '../shared/base64';
++import type { SettingsReader, SettingsSection } from './config';
++
++/** Settings by full key (`codeGty.fontSize`), as in settings.json. */
++export type Settings = Record<string, unknown>;
++
++/** The upper layers of a tab's settings (D1). */
++export interface SettingsLayers {
++  overrides?: Settings;
++  profile?: Settings;
++}
++
++/** A tab's active settings profile: its spec and what it resolved to. */
++export interface ActiveProfile {
++  spec: string;
++  values: Settings;
++}
++
++/** Error codes of the control channel (§7). */
++export type ControlError =
++  | 'unknownKey'
++  | 'notAllowed'
++  | 'badValue'
++  | 'denied'
++  | 'notTrusted'
++  | 'noPersist'
++  | 'badSettingsFile'
++  | 'profileNotFound'
++  | 'unsupportedSpec';
++
++export type Failure = { ok: false; error: ControlError; message: string };
++export type Result<T> = ({ ok: true } & T) | Failure;
++
++function fail(error: ControlError, message: string): Failure {
++  return { ok: false, error, message };
++}
++
++// ---- limits (shared with buildWebviewConfig, which clamps to them) ---------
++
++export const LIMITS = {
++  lineHeight: [1, 3],
++  letterSpacing: [-5, 20],
++  cursorWidth: [1, 10],
++  scrollback: [0, 1_000_000],
++  minimumContrastRatio: [1, 21],
++  /** OSC 50 `#+n`/`#-n` steps stay in this range (§5.7); a set must be in it too. */
++  fontSize: [6, 72],
++} as const satisfies Record<string, readonly [number, number]>;
++
++export function clamp(v: number, lo: number, hi: number): number {
++  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
++}
++
++/** A CSS font weight as VS Code's settings take it: `normal`, `bold`, or 100..900 in steps of 100 as a string. */
++export function isFontWeightString(v: unknown): v is string {
++  return typeof v === 'string' && /^(normal|bold|[1-9]00)$/.test(v);
++}
++
++// ---- the keys a tab may change (§4.2) ----------------------------------------
++
++export const COLORS_KEY = 'codeGty.colors';
++
++/** Colour names `codeGty.colors` takes (the documented ones). */
++export const COLOR_NAMES: readonly string[] = ['background', 'foreground', 'cursor', 'cursorAccent', 'selectionBackground', 'selectionForeground', ...ANSI_KEYS];
++
++type Check = (v: unknown) => string | undefined;
++
++export interface ControlKey {
++  /** The CLI's name. */
++  short: string;
++  /** The full settings key. */
++  key: string;
++  section: SettingsSection;
++  /** The key within its section. */
++  name: string;
++  /** Undefined when the value is valid, else why not. */
++  check: Check;
++}
++
++const range =
++  (lo: number, hi: number, integer = false): Check =>
++  (v) =>
++    typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi && (!integer || Number.isInteger(v))
++      ? undefined
++      : `must be ${integer ? 'an integer' : 'a number'} from ${lo} to ${hi}`;
++const limit = (k: keyof typeof LIMITS, integer = false) => range(LIMITS[k][0], LIMITS[k][1], integer);
++const boolean: Check = (v) => (typeof v === 'boolean' ? undefined : 'must be true or false');
++const oneOf =
++  (...values: string[]): Check =>
++  (v) =>
++    typeof v === 'string' && values.includes(v) ? undefined : `must be one of ${values.join(', ')}`;
++const orNull =
++  (c: Check): Check =>
++  (v) =>
++    v === null ? undefined : c(v);
++const fontWeight: Check = (v) =>
++  isFontWeightString(v) || (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v <= 1000) ? undefined : 'must be normal, bold, or a weight from 1 to 1000';
++const MAX_FONT_FAMILY = 1024;
++const fontFamily: Check = (v) =>
++  typeof v === 'string' && v.length <= MAX_FONT_FAMILY && !/[\u0000-\u001f\u007f]/.test(v) ? undefined : `must be a font family list of up to ${MAX_FONT_FAMILY} characters`;
++const MAX_COLOR = 64;
++
++/** One colour value: `#rgb`, `#rrggbb`, `#rrggbbaa` or `rgb()`/`rgba()`, as the page reads `codeGty.colors`. */
++export function checkColor(v: unknown): string | undefined {
++  return typeof v === 'string' && v.length <= MAX_COLOR && normalizeColor(v) ? undefined : 'must be a colour such as #rrggbb';
++}
++
++const colors: Check = (v) => {
++  if (!isPlainObject(v)) return 'must be an object of colours';
++  for (const [k, c] of Object.entries(v)) {
++    if (!COLOR_NAMES.includes(k)) return `has an unknown colour ${JSON.stringify(k)}`;
++    const why = checkColor(c);
++    if (why) return `${k} ${why}`;
++  }
++  return undefined;
++};
++
++function key(short: string, section: SettingsSection, name: string, check: Check): ControlKey {
++  return { short, key: `${section}.${name}`, section, name, check };
++}
++
++const T = 'terminal.integrated';
++export const CONTROL_KEYS: readonly ControlKey[] = [
++  key('font', 'codeGty', 'fontFamily', orNull(fontFamily)),
++  key('size', 'codeGty', 'fontSize', orNull(limit('fontSize'))),
++  key('lineHeight', T, 'lineHeight', limit('lineHeight')),
++  key('letterSpacing', T, 'letterSpacing', limit('letterSpacing')),
++  key('fontWeight', T, 'fontWeight', fontWeight),
++  key('fontWeightBold', T, 'fontWeightBold', fontWeight),
++  key('cursorStyle', T, 'cursorStyle', oneOf('block', 'line', 'underline')),
++  key('cursorBlinking', T, 'cursorBlinking', boolean),
++  key('cursorWidth', T, 'cursorWidth', limit('cursorWidth', true)),
++  key('drawBoldTextInBrightColors', T, 'drawBoldTextInBrightColors', boolean),
++  key('minimumContrastRatio', T, 'minimumContrastRatio', limit('minimumContrastRatio')),
++  key('customGlyphs', T, 'customGlyphs', boolean),
++  key('scrollback', T, 'scrollback', limit('scrollback', true)),
++  key('colors', 'codeGty', 'colors', colors),
++  key('highlightCursorLine', 'codeGty', 'highlightCursorLine', boolean),
++  key('bell', T, 'enableBell', boolean),
++];
++
++const byShort = new Map(CONTROL_KEYS.map((k) => [k.short, k]));
++const byKey = new Map(CONTROL_KEYS.map((k) => [k.key, k]));
++
++/** A settings key the tab may change, by full key. */
++export function controlKey(fullKey: string): ControlKey | undefined {
++  return byKey.get(fullKey);
++}
++
++export interface KeyRef {
++  key: ControlKey;
++  /** For `colors.<name>`: the one colour. */
++  color?: string;
++}
++
++/** Namespaces of real settings: a key there that is not in the list is refused, not unknown. */
++const SETTINGS_NAMESPACES = ['codeGty.', 'terminal.integrated.', 'editor.', 'gty.'];
++
++/**
++ * Resolves a CLI key: a short name (`size`), a full key
++ * (`codeGty.fontSize`), or one colour (`colors.background`,
++ * `codeGty.colors.background`).
++ */
++export function lookupKey(name: string): Result<KeyRef> {
++  const k = byShort.get(name) ?? byKey.get(name);
++  if (k) return { ok: true, key: k };
++  const m = /^(?:codeGty\.)?colors\.(.+)$/.exec(name);
++  if (m) {
++    if (COLOR_NAMES.includes(m[1])) return { ok: true, key: byKey.get(COLORS_KEY)!, color: m[1] };
++    return fail('unknownKey', `unknown colour ${JSON.stringify(m[1])}; colours: ${COLOR_NAMES.join(', ')}`);
++  }
++  if (SETTINGS_NAMESPACES.some((p) => name.startsWith(p))) return fail('notAllowed', `${name} cannot be changed from the terminal`);
++  return fail('unknownKey', `unknown key ${JSON.stringify(name)}`);
++}
++
++/** Checks a value for a key (or one colour of `colors`). */
++export function checkValue(ref: KeyRef, value: unknown): Result<{ value: unknown }> {
++  const why = ref.color !== undefined ? checkColor(value) : ref.key.check(value);
++  if (why) return fail('badValue', `${ref.color !== undefined ? `colors.${ref.color}` : ref.key.short} ${why}`);
++  return { ok: true, value: isPlainObject(value) ? { ...value } : value };
++}
++
++// ---- overrides ----------------------------------------------------------------
++
++/** The overrides with `name` set to `value` (a new object), or why not. */
++export function setOverride(overrides: Settings, name: string, value: unknown): Result<{ overrides: Settings }> {
++  const ref = lookupKey(name);
++  if (!ref.ok) return ref;
++  const checked = checkValue(ref, value);
++  if (!checked.ok) return checked;
++  const next = { ...overrides };
++  if (ref.color !== undefined) next[COLORS_KEY] = { ...colorMap(overrides[COLORS_KEY]), [ref.color]: checked.value };
++  else next[ref.key.key] = checked.value;
++  return { ok: true, overrides: next };
++}
++
++/** The overrides without `name` (one colour, or a whole key). */
++export function unsetOverride(overrides: Settings, name: string): Result<{ overrides: Settings }> {
++  const ref = lookupKey(name);
++  if (!ref.ok) return ref;
++  const next = { ...overrides };
++  if (ref.color !== undefined) {
++    const c = { ...colorMap(overrides[COLORS_KEY]) };
++    delete c[ref.color];
++    if (Object.keys(c).length) next[COLORS_KEY] = c;
++    else delete next[COLORS_KEY];
++  } else {
++    delete next[ref.key.key];
++  }
++  return { ok: true, overrides: next };
++}
++
++/**
++ * The overrides left after switching to a profile with these values: the
++ * profile's own keys win, so their overrides go; `codeGty.colors` goes per
++ * colour. Overrides for keys the profile does not set stay (§4.1).
++ */
++export function overridesAfterProfileSwitch(overrides: Settings, profile: Settings): Settings {
++  const next = { ...overrides };
++  for (const k of Object.keys(profile)) {
++    if (k !== COLORS_KEY) {
++      delete next[k];
++      continue;
++    }
++    const c = { ...colorMap(next[COLORS_KEY]) };
++    for (const name of Object.keys(colorMap(profile[k]))) delete c[name];
++    if (Object.keys(c).length) next[COLORS_KEY] = c;
++    else delete next[COLORS_KEY];
++  }
++  return next;
++}
++
++// ---- layers -------------------------------------------------------------------
++
++/**
++ * A reader that looks in the overrides, then the profile, then the settings.
++ * `codeGty.colors` is merged per colour. Without layers, `read` itself.
++ */
++export function layeredReader(read: SettingsReader, layers?: SettingsLayers): SettingsReader {
++  const o = layers?.overrides;
++  const p = layers?.profile;
++  if (isEmpty(o) && isEmpty(p)) return read;
++  return (section, name) => {
++    const full = `${section}.${name}`;
++    if (full === COLORS_KEY) {
++      const base = read(section, name);
++      if (!has(o, full) && !has(p, full)) return base;
++      return { ...colorMap(base), ...colorMap(p?.[full]), ...colorMap(o?.[full]) };
++    }
++    if (has(o, full)) return o![full];
++    if (has(p, full)) return p![full];
++    return read(section, name);
++  };
++}
++
++/** The layer a key's effective value comes from. */
++export function layerOf(layers: SettingsLayers, fullKey: string): 'override' | 'profile' | 'settings' {
++  return has(layers.overrides, fullKey) ? 'override' : has(layers.profile, fullKey) ? 'profile' : 'settings';
++}
++
++// ---- profiles -----------------------------------------------------------------
++
++/**
++ * The values a profile object applies: only the keys in §4.2 with valid
++ * values (colours one by one). `ignored` names the rest, for the reply.
++ */
++export function profileValues(obj: unknown): { values: Settings; ignored: string[] } {
++  const values: Settings = {};
++  const ignored: string[] = [];
++  if (!isPlainObject(obj)) return { values, ignored };
++  for (const [k, v] of Object.entries(obj)) {
++    const ck = byKey.get(k);
++    if (!ck) {
++      ignored.push(k);
++    } else if (k === COLORS_KEY) {
++      if (!isPlainObject(v)) {
++        ignored.push(k);
++        continue;
++      }
++      const c: Record<string, string> = {};
++      for (const [name, value] of Object.entries(v)) {
++        if (COLOR_NAMES.includes(name) && !checkColor(value)) c[name] = value as string;
++        else ignored.push(`${k}.${name}`);
++      }
++      if (Object.keys(c).length) values[k] = c;
++    } else if (ck.check(v)) {
++      ignored.push(k);
++    } else {
++      values[k] = v;
++    }
++  }
++  return { values, ignored };
++}
++
++/** A profile kept in a checkpoint, checked again on the way back in. */
++export function restoreProfile(raw: unknown): ActiveProfile | undefined {
++  if (!isPlainObject(raw) || typeof raw.spec !== 'string' || !raw.spec) return undefined;
++  return { spec: raw.spec, values: profileValues(raw.values).values };
++}
++
++export type ProfileSpec =
++  | { kind: 'none' }
++  | { kind: 'name'; name: string }
++  | { kind: 'path'; path: string }
++  | { kind: 'pointer'; path: string; pointer: string[] }
++  | { kind: 'inline'; text: string }
++  | Failure;
++
++/** Largest profile file or inline profile (§6.2). */
++export const MAX_PROFILE_BYTES = 1024 * 1024;
++
++/**
++ * Parses a profile spec (§6.2): empty, a name, or `PREFIX:rest` where the
++ * prefix is `^[A-Z][A-Z0-9_]*`. Does not read anything.
++ */
++export function parseProfileSpec(spec: string): ProfileSpec {
++  if (spec === '') return { kind: 'none' };
++  const m = /^([A-Z][A-Z0-9_]*):/.exec(spec);
++  if (!m) return { kind: 'name', name: spec };
++  const rest = spec.slice(m[0].length);
++  switch (m[1]) {
++    case 'NAME':
++      return { kind: 'name', name: rest };
++    case 'SETTINGS_PATH':
++      return isAbsolutePath(rest) ? { kind: 'path', path: rest } : fail('badValue', `SETTINGS_PATH needs an absolute path, not ${JSON.stringify(rest)}`);
++    case 'SETTINGS_PTR': {
++      // Split at the last ':' so Windows drive letters stay in the path.
++      const at = rest.lastIndexOf(':');
++      if (at < 0) return fail('badValue', 'SETTINGS_PTR needs <path>:<pointer>');
++      const path = rest.slice(0, at);
++      const pointer = parsePointer(rest.slice(at + 1).replace(/%3A/gi, ':'));
++      if (!isAbsolutePath(path)) return fail('badValue', `SETTINGS_PTR needs an absolute path, not ${JSON.stringify(path)}`);
++      if (!pointer) return fail('badValue', `${JSON.stringify(rest.slice(at + 1))} is not a JSON Pointer (it starts with / and escapes ~ as ~0, / as ~1, : as %3A)`);
++      return { kind: 'pointer', path, pointer };
++    }
++    case 'SETTINGS_INLINE': {
++      const bytes = decodeBase64(rest);
++      if (bytes.length > MAX_PROFILE_BYTES) return fail('badValue', 'SETTINGS_INLINE is larger than 1 MiB');
++      try {
++        return { kind: 'inline', text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
++      } catch {
++        return fail('badValue', 'SETTINGS_INLINE is not base64 of UTF-8 text');
++      }
++    }
++    default:
++      return fail('unsupportedSpec', `profile spec prefix ${m[1]}: is not supported`);
++  }
++}
++
++/** An absolute path on any OS: `/…`, `C:\…` or `C:/…`, or a UNC path `\\server\share…`. */
++export function isAbsolutePath(p: string): boolean {
++  return p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\/.test(p);
++}
++
++export interface ProfileSources {
++  /** `codeGty.settingsProfiles`. */
++  profiles: unknown;
++  /** Reads a file on the terminal's machine. Without it, file specs fail. */
++  readText?(path: string): Promise<string>;
++}
++
++export type ProfileResult = Result<{ spec: string; values: Settings; ignored: string[] }>;
++
++/** Resolves a spec to the settings it applies. An empty spec resolves to no values. */
++export async function resolveProfileSpec(spec: string, sources: ProfileSources): Promise<ProfileResult> {
++  const parsed = parseProfileSpec(spec);
++  if ('ok' in parsed) return parsed;
++  const done = (obj: unknown): ProfileResult => ({ ok: true, spec, ...profileValues(obj) });
++  switch (parsed.kind) {
++    case 'none':
++      return { ok: true, spec, values: {}, ignored: [] };
++    case 'name': {
++      const all = sources.profiles;
++      if (!isPlainObject(all) || !Object.prototype.hasOwnProperty.call(all, parsed.name) || !isPlainObject(all[parsed.name])) {
++        return fail('profileNotFound', `no settings profile named ${JSON.stringify(parsed.name)} in codeGty.settingsProfiles`);
++      }
++      return done(all[parsed.name]);
++    }
++    case 'inline': {
++      let obj: unknown;
++      try {
++        obj = parseJsonc(parsed.text);
++      } catch (e) {
++        return fail('badValue', `SETTINGS_INLINE is not JSON: ${(e as Error).message}`);
++      }
++      return isPlainObject(obj) ? done(obj) : fail('badValue', 'SETTINGS_INLINE is not a JSON object');
++    }
++    case 'path':
++    case 'pointer': {
++      if (!sources.readText) return fail('badSettingsFile', 'settings files cannot be read here');
++      let text: string;
++      try {
++        text = await sources.readText(parsed.path);
++      } catch (e) {
++        return fail('badSettingsFile', `cannot read ${parsed.path}: ${(e as Error).message}`);
++      }
++      if (text.length > MAX_PROFILE_BYTES) return fail('badSettingsFile', `${parsed.path} is larger than 1 MiB`);
++      let doc: unknown;
++      try {
++        doc = parseJsonc(text);
++      } catch (e) {
++        // The parser's message quotes the text near the error: a file's contents are never sent back (§9).
++        const at = /position (\d+)/.exec((e as Error).message);
++        return fail('badSettingsFile', `${parsed.path} is not JSON${at ? ` (at position ${at[1]})` : ''}`);
++      }
++      const obj = parsed.kind === 'pointer' ? resolvePointer(doc, parsed.pointer) : doc;
++      if (obj === undefined) return fail('badSettingsFile', `nothing at that pointer in ${parsed.path}`);
++      return isPlainObject(obj) ? done(obj) : fail('badSettingsFile', `not a JSON object${parsed.kind === 'pointer' ? ' at that pointer' : ''} in ${parsed.path}`);
++    }
++  }
++}
++
++// ---- naming and choosing profiles (§6.3) ---------------------------------------
++
++/** Whether a spec is a snapshot (`SETTINGS_INLINE:`), which is never read again. */
++export function isInlineSpec(spec: string): boolean {
++  const p = parseProfileSpec(spec);
++  return !('ok' in p) && p.kind === 'inline';
++}
++
++/** The spec that names a `codeGty.settingsProfiles` entry: `NAME:` only where the name looks like a prefix. */
++export function specForName(name: string): string {
++  return /^[A-Z][A-Z0-9_]*:/.test(name) ? `NAME:${name}` : name;
++}
++
++/**
++ * What a tab shows for its profile (the window title, the tab): the name, a
++ * file's own name (with the pointer for a part of a file), or `inline`.
++ */
++export function profileLabel(spec: string): string {
++  const p = parseProfileSpec(spec);
++  if ('ok' in p) return spec;
++  const base = (path: string) => path.split(/[\\/]/).pop() || path;
++  switch (p.kind) {
++    case 'none':
++      return '';
++    case 'name':
++      return p.name;
++    case 'path':
++      return base(p.path);
++    case 'pointer':
++      return `${base(p.path)}#/${p.pointer.join('/')}`;
++    case 'inline':
++      return 'inline';
++  }
++}
++
++/** One line of the Switch Settings Profile quick pick. */
++export interface ProfilePick {
++  label: string;
++  description?: string;
++  /** What choosing it does: switch to `spec` (empty: none), or ask for a file. */
++  action: 'switch' | 'file';
++  spec: string;
++}
++
++/**
++ * The quick pick of **Switch Settings Profile…**: the names in
++ * `codeGty.settingsProfiles` (objects only), then None and From File…. The
++ * active spec is marked.
++ */
++export function profilePicks(profiles: unknown, active: string | undefined): ProfilePick[] {
++  const names = isPlainObject(profiles) ? Object.keys(profiles).filter((n) => n && isPlainObject(profiles[n])) : [];
++  const mark = (spec: string): string | undefined => (spec === (active ?? '') ? 'active' : undefined);
++  const picks: ProfilePick[] = names.map((n) => ({ label: n, description: mark(specForName(n)), action: 'switch', spec: specForName(n) }));
++  picks.push({ label: 'None', description: mark('') ?? 'use the settings', action: 'switch', spec: '' });
++  picks.push({ label: 'From File…', action: 'file', spec: '' });
++  return picks;
++}
++
++// ---- JSON Pointer (RFC 6901) --------------------------------------------------
++
++/** A pointer's reference tokens, or undefined if it is not a pointer. `''` is the whole document. */
++export function parsePointer(pointer: string): string[] | undefined {
++  if (pointer === '') return [];
++  if (!pointer.startsWith('/')) return undefined;
++  const tokens = pointer.slice(1).split('/');
++  if (tokens.some((t) => /~(?![01])/.test(t))) return undefined;
++  return tokens.map((t) => t.replace(/~1/g, '/').replace(/~0/g, '~'));
++}
++
++/** The value at a pointer, or undefined when there is none. */
++export function resolvePointer(doc: unknown, tokens: string[]): unknown {
++  let cur = doc;
++  for (const t of tokens) {
++    if (Array.isArray(cur)) {
++      if (!/^(0|[1-9][0-9]*)$/.test(t) || Number(t) >= cur.length) return undefined;
++      cur = cur[Number(t)];
++    } else if (isPlainObject(cur) && Object.prototype.hasOwnProperty.call(cur, t)) {
++      cur = cur[t];
++    } else {
++      return undefined;
++    }
++  }
++  return cur;
++}
++
++// ---- JSONC --------------------------------------------------------------------
++
++/**
++ * Parses JSON with comments (`//`, `/* *\/`) and trailing commas, as VS Code
++ * reads settings.json. Throws a SyntaxError like JSON.parse; positions in
++ * its message match the original text.
++ */
++export function parseJsonc(text: string): unknown {
++  let out = '';
++  let i = 0;
++  const n = text.length;
++  /** Index in `out` of a comma after a value, followed so far only by whitespace and comments. */
++  let comma = -1;
++  /** The last character emitted that is not whitespace (strings count as '"'). */
++  let prev = '';
++  if (text.charCodeAt(0) === 0xfeff) {
++    out = ' ';
++    i = 1;
++  }
++  while (i < n) {
++    const c = text[i];
++    if (c === '"') {
++      let j = i + 1;
++      while (j < n && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
++      out += text.slice(i, j + 1);
++      i = j + 1;
++      comma = -1;
++      prev = '"';
++    } else if (c === '/' && text[i + 1] === '/') {
++      const nl = text.indexOf('\n', i);
++      const end = nl < 0 ? n : nl;
++      out += ' '.repeat(end - i);
++      i = end;
++    } else if (c === '/' && text[i + 1] === '*') {
++      const close = text.indexOf('*/', i + 2);
++      if (close < 0) throw new SyntaxError(`Unterminated comment at position ${i}`);
++      out += text.slice(i, close + 2).replace(/[^\n]/g, ' ');
++      i = close + 2;
++    } else {
++      if ((c === '}' || c === ']') && comma >= 0) out = `${out.slice(0, comma)} ${out.slice(comma + 1)}`;
++      if (!/\s/.test(c)) {
++        // Only a comma after a value can be trailing: `[,]` and `,,` stay errors.
++        comma = c === ',' && prev !== '' && !'[{,:'.includes(prev) ? out.length : -1;
++        prev = c;
++      }
++      out += c;
++      i++;
++    }
++  }
++  return JSON.parse(out);
++}
++
++// ---- helpers ------------------------------------------------------------------
++
++export function isPlainObject(v: unknown): v is Record<string, unknown> {
++  return typeof v === 'object' && v !== null && !Array.isArray(v);
++}
++
++function has(o: Settings | undefined, k: string): boolean {
++  return !!o && Object.prototype.hasOwnProperty.call(o, k);
++}
++
++function isEmpty(o: Settings | undefined): boolean {
++  return !o || Object.keys(o).length === 0;
++}
++
++function colorMap(v: unknown): Record<string, unknown> {
++  return isPlainObject(v) ? v : {};
++}
+diff --git a/extension/src/core/session.ts b/extension/src/core/session.ts
+index 689e279..1858090 100644
+--- a/extension/src/core/session.ts
++++ b/extension/src/core/session.ts
+@@ -16,16 +16,51 @@
+ import { Vt } from '../../vt/core';
+ import { loadVtSync } from '../../vt/loader';
+ import type { ProgramStatusReport, ProgressState, SemanticPromptEvent, UnknownSequence } from '../../vt/terminal';
++import { RenderState } from '../../vt/render';
+ import { Modes } from '../../vt/terminal';
+-import { EngineOptions, HostEngine } from '../engine/hostEngine';
++import { CellMetrics, ControlCommand, EngineOptions, HostEngine } from '../engine/hostEngine';
++import { AttentionRequest, featureFlags, isLocalHost, MAX_USER_VAR_BYTES, MAX_USER_VARS, parseAttention, parseNotification, parseRemoteHost, parseUserVar, RemoteHost } from '../engine/iterm';
++import type { Osc50Command } from '../engine/osc50';
++import {
++  CLEAR_SCROLLBACK,
++  ColorValue,
++  CursorShape,
++  decscusr,
++  dynamicColor,
++  hexColor,
++  paletteColor,
++  parseColorValue,
++  parseCursorShape,
++  parseSetColors,
++  resolveColor,
++  RESET_CURSOR_COLOR,
++} from '../engine/translate';
+ import type { KittyNotification, KittyOutcome } from '../engine/kittyNotify';
+ import { parseFileUri } from '../fileUri';
+ import { ExitMsg, ProcessInfoMsg } from '../protocol';
+ import { isMultiline } from '../shared/paste';
+-import { HostToWebview, parseWebviewMessage, PersistedState, WebviewToHost } from '../shared/messages';
++import { HostToWebview, parseWebviewMessage, PersistedState, WebviewConfig, WebviewToHost } from '../shared/messages';
+ import { BUNDLED_FAMILIES } from './config';
++import {
++  ActiveProfile,
++  isInlineSpec,
++  overridesAfterProfileSwitch,
++  profileLabel,
++  ProfilePick,
++  profilePicks,
++  ProfileResult,
++  profileValues,
++  resolveProfileSpec,
++  restoreProfile,
++  Result,
++  setOverride,
++  Settings,
++  unsetOverride,
++  LIMITS,
++  profileValues as presetValues,
++} from './control';
+ import type { Disposable, LaunchPlan, Logger, MessageItem, Platform, TerminalView } from './platform';
+-import type { SessionListener, SidecarClient } from './sidecarClient';
++import type { SessionInfo, SessionListener, SidecarClient } from './sidecarClient';
+ 
+ /** Font settings already warned about, so every tab does not warn again. */
+ const warnedFonts = new Set<string>();
+@@ -42,6 +77,10 @@ export interface SessionHost {
+   onSessionClosed(s: TerminalSession): void;
+   onSequence(s: TerminalSession, seq: UnknownSequence): void;
+   onStatusChanged(s: TerminalSession): void;
++  /** OSC 1337 SetUserVar: a tab's variable was set (for other extensions). */
++  onUserVar?(s: TerminalSession, name: string, value: string): void;
++  /** A tab's settings profile changed (a spec, or none: undefined). */
++  onProfileChanged?(s: TerminalSession, spec: string | undefined): void;
+   reopen(s: TerminalSession): void;
+   /** VS Code is closing or reloading the window: sessions must be left running. */
+   readonly shuttingDown: boolean;
+@@ -59,6 +98,10 @@ export interface CreateOptions {
+ 
+ const encoder = new TextEncoder();
+ 
++function sameProfile(a: ActiveProfile | undefined, b: ActiveProfile | undefined): boolean {
++  return a === b || (!!a && !!b && a.spec === b.spec && JSON.stringify(a.values) === JSON.stringify(b.values));
++}
++
+ /** Strips characters that can disguise text shown outside the terminal. */
+ function sanitize(s: string, max = 200): string {
+   return s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, max);
+@@ -97,6 +140,28 @@ export class TerminalSession implements SessionListener {
+   private sawPrompt = false;
+   cwd: string | undefined;
+   renamed: string | undefined;
++  /** This tab's own setting changes, by full key (PLAN-osc1337-osc50-control §4.1). */
++  private overrides: Settings = {};
++  /** This tab's settings profile. */
++  private profile: ActiveProfile | undefined;
++  /** OSC 1337 SetUserVar: this tab's variables (at most MAX_USER_VARS, each up to MAX_USER_VAR_BYTES). */
++  private userVars = new Map<string, string>();
++  /** OSC 1337 RemoteHost: where the shell says it runs, when it is not this machine file links are not opened here. */
++  private remoteHost: RemoteHost | undefined;
++  /** OSC 1337 RequestAttention: the tab is marked until it is focused. */
++  private attention = false;
++  /** The semantic-prompt effects of bytes the host injected itself (SetMark) are not the program's. */
++  private muteSemantic = false;
++  /** The profile the tab started with (`codeGty.settingsProfile` then): RIS goes back to it. */
++  private startProfile: ActiveProfile | undefined;
++  /** Counts resets: a switch still being read when one happens is dropped. */
++  private profileEpoch = 0;
++  /** Counts changes of the profile, so a re-resolution that was waiting for a file does not undo them. */
++  private profileVersion = 0;
++  /** Switches wait for each other, so SetProfile sequences apply in the order they were sent. */
++  private profileQueue: Promise<unknown> = Promise.resolve();
++  /** The profile spec the host and the title were last told about. */
++  private announcedProfile: string | undefined;
+ 
+   protected readonly platform: Platform;
+   view!: TerminalView;
+@@ -123,6 +188,7 @@ export class TerminalSession implements SessionListener {
+     this.detachWebview();
+     this.view = view;
+     this.webviewReady = false;
++    if (this.tabColor !== undefined) this.platform.setTabColor(view, this.tabColor);
+     this.updateTitle();
+     this.disposables.push(
+       view.onMessage((m) => void this.onMessage(m)),
+@@ -131,6 +197,7 @@ export class TerminalSession implements SessionListener {
+           this.host.onSessionFocused(this);
+           this.post({ type: 'focus' });
+           this.clearSeenStatus();
++          this.clearAttention();
+         }
+         // Without retainContextWhenHidden a hidden webview is destroyed; its
+         // replacement will say 'ready' and get a snapshot.
+@@ -147,8 +214,13 @@ export class TerminalSession implements SessionListener {
+     return this.platform.setting(key, fallback);
+   }
+ 
++  /** The tab title without the progress badge. */
++  private get baseTitle(): string {
++    return this.renamed || this.tabTitle || this.sequenceTitle || (this.busy && this.processName) || `Ghostty ${this.number}`;
++  }
++
+   get title(): string {
+-    const base = this.renamed || this.tabTitle || this.sequenceTitle || (this.busy && this.processName) || `Ghostty ${this.number}`;
++    const base = (this.attention ? '\u25cf ' : '') + this.baseTitle;
+     const p = this.progress;
+     if (!p || p.state === 'remove') return base;
+     const badge = p.state === 'error' ? '✕' : p.state === 'pause' ? '⏸' : p.percent >= 0 ? `${p.percent}%` : '…';
+@@ -184,12 +256,18 @@ export class TerminalSession implements SessionListener {
+     this.view.post(msg);
+   }
+ 
++  /** The page config for this tab: settings, then its profile, then its overrides. */
++  config(): WebviewConfig {
++    return this.platform.webviewConfig({ overrides: this.overrides, profile: this.profile?.values });
++  }
++
+   pushConfig(): void {
+-    this.post({ type: 'config', config: this.platform.webviewConfig() });
++    const config = this.config();
++    this.post({ type: 'config', config });
+     const e = this.engine;
+     if (!e) return;
+     e.setClipboardPolicy(this.clipboardPolicy());
+-    e.setScrollback(this.platform.webviewConfig().scrollback);
++    e.setScrollback(config.scrollback);
+     e.setImages(this.setting<boolean>('images', true));
+     e.setReplyStrings(this.xtversion(), this.setting<string>('answerback', ''));
+   }
+@@ -237,7 +315,7 @@ export class TerminalSession implements SessionListener {
+       case 'ready': {
+         const recreated = this.spawned;
+         this.webviewReady = true;
+-        this.post({ type: 'init', config: this.platform.webviewConfig(), restored: this.restored && !recreated });
++        this.post({ type: 'init', config: this.config(), restored: this.restored && !recreated });
+         this.persist();
+         // A webview recreated for a running session starts from a snapshot.
+         if (this.engine) this.attachWebview();
+@@ -245,8 +323,8 @@ export class TerminalSession implements SessionListener {
+         break;
+       }
+       case 'resize':
+-        this.engine?.setMetrics({ cellWidth: msg.cellWidth, cellHeight: msg.cellHeight });
+-        this.metrics = { cellWidth: msg.cellWidth, cellHeight: msg.cellHeight };
++        this.metrics = { cellWidth: msg.cellWidth, cellHeight: msg.cellHeight, dpr: msg.dpr ?? 1 };
++        this.engine?.setMetrics(this.metrics);
+         await this.onResize(msg.cols, msg.rows);
+         break;
+       case 'input':
+@@ -270,6 +348,11 @@ export class TerminalSession implements SessionListener {
+         await this.paste(msg.text ?? (await this.platform.clipboard.readText()));
+         break;
+       case 'openLink':
++        if (msg.kind === 'file' && this.remoteHost && !isLocalHost(this.remoteHost.host, this.platform.hostname?.())) {
++          // The path names a file on the machine the shell says it is on (RemoteHost).
++          this.host.log.info(`Session ${this.number}: not opening ${JSON.stringify(msg.text)} here: the shell is on ${this.remoteHost.host}`);
++          break;
++        }
+         await this.platform.openLink(msg.kind, msg.text, this.cwd);
+         break;
+       case 'bell':
+@@ -278,6 +361,7 @@ export class TerminalSession implements SessionListener {
+         if (msg.focused) {
+           this.host.onSessionFocused(this);
+           this.clearSeenStatus();
++          this.clearAttention();
+         }
+         break;
+       case 'theme':
+@@ -313,7 +397,7 @@ export class TerminalSession implements SessionListener {
+     );
+   }
+ 
+-  private metrics = { cellWidth: 9, cellHeight: 18 };
++  private metrics: CellMetrics = { cellWidth: 9, cellHeight: 18, dpr: 1 };
+ 
+   /** The text area in pixels, as programs read it from the PTY (TIOCGWINSZ). */
+   private pixels(cols = this.cols, rows = this.rows): { width: number; height: number } {
+@@ -382,6 +466,9 @@ export class TerminalSession implements SessionListener {
+     }
+     this.sidecarClient = client;
+     this.sessionId = id;
++    // The tab's settings layers come back first: they set the engine's scrollback.
++    const hadSettings = this.restoreSettings(got.meta);
++    this.restoreSession1337(got.meta);
+     try {
+       this.engine = this.createEngine(got.cols, got.rows, got.exact ? got.data : undefined);
+     } catch (e) {
+@@ -402,7 +489,9 @@ export class TerminalSession implements SessionListener {
+     this.spawned = true;
+     this.resolvePid();
+     this.host.log.info(`Session ${id}: reattached (${got.exact ? 'exact snapshot' : 'recent output only'}${got.exited ? ', exited' : ''})`);
++    this.announceProfile();
+     this.updateTitle();
++    if (hadSettings) this.pushConfig();
+     if (this.webviewReady) this.attachWebview();
+     this.persist();
+     // Fit the session to this window.
+@@ -448,7 +537,18 @@ export class TerminalSession implements SessionListener {
+       return;
+     }
+     try {
+-      const meta = { title: this.title, cwd: this.cwd, name: this.renamed, scrollback: this.platform.webviewConfig().scrollback, workspace: this.platform.workspaceName };
++      const meta = {
++        title: this.title,
++        cwd: this.cwd,
++        name: this.renamed,
++        scrollback: this.config().scrollback,
++        workspace: this.platform.workspaceName,
++        overrides: Object.keys(this.overrides).length ? this.overrides : undefined,
++        remoteHost: this.remoteHost,
++        userVars: this.userVars.size ? Object.fromEntries(this.userVars) : undefined,
++        profile: this.profile,
++        startProfile: this.startProfile,
++      };
+       this.sidecarClient.checkpoint(this.sessionId, this.consumed, meta, e.snapshot());
+       this.lastCheckpoint = Date.now();
+     } catch (err) {
+@@ -478,7 +578,7 @@ export class TerminalSession implements SessionListener {
+   }
+ 
+   private createEngine(cols: number, rows: number, restore?: Uint8Array): HostEngine {
+-    const cfg = this.platform.webviewConfig();
++    const cfg = this.config();
+     this.vt = loadVtSync(this.host.vtModule(), { log: (l) => this.host.log.info(`[vt ${this.number}] ${l}`) });
+     const opts: EngineOptions = {
+       cols,
+@@ -528,15 +628,29 @@ export class TerminalSession implements SessionListener {
+       focusTerminal: () => this.view.reveal(),
+       progress: (state, pct) => this.onProgress(state, pct),
+       programStatus: (r) => this.onProgramStatus(r),
+-      semanticPrompt: (ev) => this.onSemanticPrompt(ev),
++      semanticPrompt: (ev) => {
++        if (!this.muteSemantic) this.onSemanticPrompt(ev);
++      },
++      log: (m) => this.host.log.warn(`Session ${this.number}: ${m}`),
+       reset: () => {
+         this.sequenceTitle = undefined;
+         this.tabTitle = undefined;
+         this.status.clear();
+         this.host.onStatusChanged(this);
+         this.updateTitle();
++        this.resetSettings();
+       },
+       unknownSequence: (seq) => this.host.onSequence(this, seq),
++      control: (cmd) => this.control(cmd),
++      variable: (name) => this.variable(name),
++      features: () => {
++        const f = featureFlags((k, d) => this.setting(k, d));
++        return { notifications: f.notifications, progress: f.progress };
++      },
++      font: () => {
++        const c = this.config();
++        return { family: c.fontFamily, size: c.fontSize };
++      },
+       colorScheme: () => this.platform.colorScheme(),
+       error: (e) => this.host.log.error(`[engine ${this.number}] ${(e as Error).stack ?? e}`),
+     });
+@@ -550,6 +664,7 @@ export class TerminalSession implements SessionListener {
+     try {
+       client = await this.host.sidecar();
+       plan = this.host.planLaunch(this.cwd, this.options);
++      await this.startSettingsProfile();
+       this.engine = this.createEngine(cols, rows);
+     } catch (e) {
+       this.failed(`Could not start the terminal: ${(e as Error).message}`);
+@@ -559,6 +674,10 @@ export class TerminalSession implements SessionListener {
+     this.rows = rows;
+     this.engine.setMetrics(this.metrics);
+     this.engine.resize(cols, rows, this.metrics);
++    if (this.profile) {
++      this.pushConfig();
++      this.announceProfile();
++    }
+     this.sidecarClient = client;
+     this.sessionId = client.allocateId();
+     this.cwd = plan.cwd;
+@@ -805,6 +924,555 @@ export class TerminalSession implements SessionListener {
+     if (e.term.getMode(Modes.REPORT_COLOR_SCHEME)) this.sidecarClient?.input(this.sessionId, `\x1b[?997;${dark ? 1 : 2}n`);
+   }
+ 
++  // ---- OSC 1337 / OSC 50 (PLAN-osc1337-osc50-control §5) -----------------
++
++  /**
++   * OSC 1337 ReportVariable (§5.1), for a name without `session.`; the
++   * engine answers `columns` and `rows` itself. Names that are not known
++   * (yet) get an empty value. Never the environment or files (§9).
++   */
++  private variable(name: string): string | undefined {
++    switch (name) {
++      case 'name':
++        return this.baseTitle;
++      case 'path':
++        return this.cwd;
++      case 'profileName':
++        return this.profile?.spec;
++      case 'termid':
++        return this.sessionId ? String(this.sessionId) : undefined;
++      case 'hostname':
++        return this.remoteHost?.host;
++      case 'username':
++        return this.remoteHost?.user;
++      default:
++        return name.startsWith('user.') ? this.userVars.get(name.slice('user.'.length)) : undefined;
++    }
++  }
++
++  /**
++   * The commands the engine hands over (§5.2–§5.7). Step 3 acts on the ones
++   * that change how the tab looks; the rest are consumed with no effect until
++   * their step.
++   */
++  private control(cmd: ControlCommand): void {
++    if (cmd.kind === 'osc50') {
++      this.osc50(cmd.command);
++      return;
++    }
++    switch (cmd.key) {
++      case 'CursorShape':
++        this.cursorShape(parseCursorShape(cmd.value));
++        break;
++      case 'SetColors':
++        this.setColors(cmd.value);
++        break;
++      case 'HighlightCursorLine': {
++        const on = /^(yes|true|1)$/i.test(cmd.value ?? '') ? true : /^(no|false|0)$/i.test(cmd.value ?? '') ? false : undefined;
++        if (on !== undefined) this.applyOverrides([['highlightCursorLine', on]]);
++        break;
++      }
++      case 'ClearScrollback':
++        this.engine?.injectNow(CLEAR_SCROLLBACK);
++        break;
++      case 'SetProfile':
++        // No value (`SetProfile` alone) is nothing; an empty one means none.
++        if (cmd.value !== undefined) void this.setProfileFromSequence(cmd.value);
++        break;
++      case 'RemoteHost':
++        this.setRemoteHost(cmd.value);
++        break;
++      case 'SetUserVar':
++        this.setUserVar(cmd.value);
++        break;
++      case 'SetMark':
++        this.setMark();
++        break;
++      case 'Notification': {
++        const n = parseNotification(cmd.value);
++        if (n) this.notify([n.title, n.subtitle].filter(Boolean).join(' - '), n.message);
++        break;
++      }
++      case 'RequestAttention': {
++        const a = parseAttention(cmd.value);
++        if (a) this.requestAttention(a);
++        break;
++      }
++      default:
++        break;
++    }
++  }
++
++  // ---- session information (§5.3) -----------------------------------------
++
++  private setRemoteHost(value: string | undefined): void {
++    const r = parseRemoteHost(value);
++    if (r === undefined) return;
++    this.remoteHost = r === 'clear' ? undefined : r;
++    this.scheduleCheckpoint();
++  }
++
++  private setUserVar(value: string | undefined): void {
++    const v = parseUserVar(value);
++    if (v.kind === 'invalid') return;
++    if (v.kind === 'tooLarge') {
++      this.host.log.warn(`Session ${this.number}: SetUserVar ${JSON.stringify(v.name)} refused: ${v.bytes} bytes is over ${MAX_USER_VAR_BYTES}`);
++      return;
++    }
++    if (!this.userVars.has(v.name) && this.userVars.size >= MAX_USER_VARS) {
++      this.host.log.warn(`Session ${this.number}: SetUserVar ${JSON.stringify(v.name)} refused: ${MAX_USER_VARS} variables already`);
++      return;
++    }
++    const changed = this.userVars.get(v.name) !== v.value;
++    this.userVars.set(v.name, v.value);
++    if (!changed) return;
++    this.scheduleCheckpoint();
++    try {
++      this.host.onUserVar?.(this, v.name, v.value);
++    } catch (e) {
++      this.host.log.error(`Session ${this.number}: onUserVar: ${(e as Error).message}`);
++    }
++  }
++
++  /** This tab's user variables (a copy). */
++  get userVariables(): Record<string, string> {
++    return Object.fromEntries(this.userVars);
++  }
++
++  /** Where the shell says it runs (RemoteHost), if it said. */
++  get remote(): RemoteHost | undefined {
++    return this.remoteHost && { ...this.remoteHost };
++  }
++
++  /** Takes RemoteHost and the user variables back from a checkpoint (checked again). */
++  private restoreSession1337(meta: SessionInfo['meta']): void {
++    this.remoteHost = undefined;
++    this.userVars = new Map();
++    const rh = meta?.remoteHost as Partial<RemoteHost> | undefined;
++    if (rh && typeof rh.host === 'string') {
++      const r = parseRemoteHost(`${typeof rh.user === 'string' && rh.user ? `${rh.user}@` : ''}${rh.host}`);
++      if (r && r !== 'clear') this.remoteHost = r;
++    }
++    const uv = meta?.userVars;
++    if (uv && typeof uv === 'object' && !Array.isArray(uv)) {
++      for (const [k, v] of Object.entries(uv as Record<string, unknown>)) {
++        if (this.userVars.size >= MAX_USER_VARS) break;
++        if (typeof v !== 'string' || k.length > 128 || /[\u0000-\u001f\u007f]/.test(k) || new TextEncoder().encode(v).length > MAX_USER_VAR_BYTES) continue;
++        this.userVars.set(k, v);
++      }
++    }
++  }
++
++  /**
++   * SetMark: the cursor's line joins Scroll to Previous/Next Command, as a
++   * prompt-style mark (OSC 133;A). Command navigation reads only OSC 133 row
++   * flags, so this is the §14.6 fallback; libghostty-vt's tracked references
++   * are not used. The bytes reach both engines at this point of the stream;
++   * the semantic-prompt event they cause is not the program's. Only A is
++   * written: a following C (command output) would clear the row's mark.
++   * In the middle of a line the cursor goes to column 0 for the mark and
++   * back (A would otherwise start a new line).
++   * What follows counts as prompt text until the program's next 133;C or
++   * 133;A. Not on the alternate screen (it has no scrollback to navigate).
++   */
++  private setMark(): void {
++    const e = this.engine;
++    if (!e || e.term.altScreen) return;
++    const x = e.term.cursorX;
++    // 133;A at a column other than 0 first moves to a new line. Go to column 0
++    // and back instead, so the program's text stays on the marked line. (At
++    // the last column a wrap may be pending, which the way back would lose:
++    // there the new line is taken.)
++    const inLine = x > 0 && x < e.term.cols - 1;
++    this.muteSemantic = true;
++    try {
++      e.injectNow(inLine ? `\r\x1b]133;A\x1b\\\x1b[${x + 1}G` : '\x1b]133;A\x1b\\');
++    } finally {
++      this.muteSemantic = false;
++    }
++  }
++
++  // ---- attention (§5.4) --------------------------------------------------
++
++  /**
++   * RequestAttention. `yes` and `once` mark the tab until it is focused (or
++   * `no`), and ask the window for attention: critical for `yes`,
++   * informational for `once` and `fireworks`. Nothing happens when the tab
++   * is already in front with the window focused. VS Code has no API to flash
++   * the window, so there a message is shown as `codeGty.notifications` allows.
++   */
++  private requestAttention(a: AttentionRequest): void {
++    if (a === 'no') {
++      this.clearAttention(true);
++      return;
++    }
++    if (this.view.active && this.platform.windowFocused()) return;
++    if (!this.attention) {
++      this.attention = true;
++      this.updateTitle();
++      if (this.wantsNotification()) {
++        void this.platform.showMessage('info', `${this.title}: needs your attention`, {}, { title: 'Show Terminal' }).then((c) => {
++          if (c) this.view.reveal();
++        });
++      }
++    }
++    this.platform.requestAttention?.(a === 'yes' ? 'critical' : 'informational');
++  }
++
++  /** The tab was focused, or RequestAttention=no. */
++  private clearAttention(explicit = false): void {
++    if (!this.attention) {
++      if (explicit) this.platform.requestAttention?.('none');
++      return;
++    }
++    this.attention = false;
++    this.updateTitle();
++    this.platform.requestAttention?.('none');
++  }
++
++  // ---- how the tab looks (§5.2, §5.7) ------------------------------------
++
++  /** The cursor as the engine has it now: the shape (hollow counts as a block) and whether it blinks. */
++  private currentCursor(): { shape: CursorShape; blinking: boolean } {
++    const e = this.engine;
++    if (!e) return { shape: 'block', blinking: false };
++    const rs = new RenderState(e.vt);
++    try {
++      rs.update(e.term);
++      const c = rs.cursor();
++      return { shape: c.style === 'hollow' ? 'block' : c.style, blinking: c.blinking };
++    } finally {
++      rs.dispose();
++    }
++  }
++
++  /** `CursorShape`: DECSCUSR, blinking when `cursorBlinking` is on. */
++  private cursorShape(shape: CursorShape | undefined): void {
++    if (shape) this.engine?.injectNow(decscusr(shape, this.config().cursorBlink));
++  }
++
++  private currentPalette(): number[] {
++    return this.engine?.term.palette() ?? [];
++  }
++
++  /** Sets overrides together: all are checked first, and nothing changes if one is refused. */
++  private applyOverrides(pairs: [string, unknown][], unset: string[] = []): boolean {
++    let next = this.overrides;
++    for (const [name, value] of pairs) {
++      const r = setOverride(next, name, value);
++      if (!r.ok) {
++        this.host.log.warn(`Session ${this.number}: ${r.message}`);
++        return false;
++      }
++      next = r.overrides;
++    }
++    for (const name of unset) {
++      const r = unsetOverride(next, name);
++      if (r.ok) next = r.overrides;
++    }
++    this.overrides = next;
++    this.settingsChanged();
++    return true;
++  }
++
++  /** `SetColors=<key>=<value>`. */
++  private setColors(value: string | undefined): void {
++    const sc = parseSetColors(value);
++    const e = this.engine;
++    if (!sc || !e) return;
++    const rgb = (c: ColorValue) => resolveColor(c, this.currentPalette());
++    switch (sc.kind) {
++      case 'dynamic': {
++        const c = rgb(sc.color);
++        if (c !== undefined) e.injectNow(dynamicColor(sc.code, c));
++        break;
++      }
++      case 'palette': {
++        const c = rgb(sc.color);
++        if (c !== undefined) e.injectNow(paletteColor(sc.index, c));
++        break;
++      }
++      case 'override': {
++        const c = rgb(sc.color);
++        if (c !== undefined) this.applyOverrides([[`colors.${sc.name}`, hexColor(c)]]);
++        break;
++      }
++      case 'preset':
++        this.applyPreset(sc.name);
++        break;
++      case 'tab': {
++        const c = sc.color ? rgb(sc.color) : undefined;
++        if (!sc.color || c !== undefined) this.setTabColor(c === undefined ? undefined : hexColor(c));
++        break;
++      }
++      case 'ignored':
++        break;
++    }
++  }
++
++  /**
++   * `SetColors=preset=<name>`: the colours of `codeGty.settingsProfiles[<name>]`,
++   * as this tab's overrides, colour by colour. Only a name in the setting is
++   * looked up (never a file); an unknown name does nothing.
++   */
++  private applyPreset(name: string): void {
++    const profiles = this.setting<unknown>('settingsProfiles', {});
++    if (typeof profiles !== 'object' || profiles === null || !Object.prototype.hasOwnProperty.call(profiles, name)) return;
++    const colors = presetValues((profiles as Record<string, unknown>)[name]).values['codeGty.colors'];
++    if (typeof colors !== 'object' || colors === null) return;
++    this.applyOverrides(Object.entries(colors).map(([k, v]) => [`colors.${k}`, v]));
++  }
++
++  private tabColor: string | undefined;
++
++  /** The tab's colour dot (VS Code); not kept in the checkpoint. */
++  private setTabColor(color: string | undefined): void {
++    this.tabColor = color;
++    this.platform.setTabColor(this.view, color);
++  }
++
++  /** OSC 50: the font (xterm) and the cursor (Konsole). The query is answered by the engine. */
++  private osc50(cmd: Exclude<Osc50Command, { kind: 'query' }>): void {
++    switch (cmd.kind) {
++      case 'font':
++        this.applyOverrides([...(cmd.family ? [['font', cmd.family] as [string, unknown]] : []), ...(cmd.size !== undefined ? [['size', cmd.size] as [string, unknown]] : [])]);
++        break;
++      case 'step': {
++        const size = Math.min(LIMITS.fontSize[1], Math.max(LIMITS.fontSize[0], this.config().fontSize + cmd.delta));
++        this.applyOverrides([['size', size]]);
++        break;
++      }
++      case 'default':
++        this.applyOverrides([], ['font', 'size']);
++        break;
++      case 'entry': {
++        const family = BUNDLED_FAMILIES[cmd.index - 1];
++        if (family) this.applyOverrides([['font', `'${family}', monospace`]]);
++        break;
++      }
++      case 'konsole':
++        for (const { key, value } of cmd.settings) this.konsole(key, value);
++        break;
++      case 'invalid':
++        break;
++    }
++  }
++
++  private konsoleCursorColor: number | undefined;
++
++  private konsole(key: string, value: string): void {
++    const e = this.engine;
++    if (!e) return;
++    switch (key) {
++      case 'CursorShape':
++        this.cursorShape(parseCursorShape(value));
++        break;
++      case 'BlinkingCursorEnabled':
++        if (value === '0' || value === '1') e.injectNow(decscusr(this.currentCursor().shape, value === '1'));
++        break;
++      case 'CustomCursorColor': {
++        const c = parseColorValue(value);
++        if (!c || !('rgb' in c)) return;
++        this.konsoleCursorColor = c.rgb;
++        e.injectNow(dynamicColor(12, c.rgb));
++        break;
++      }
++      case 'UseCustomCursorColor':
++        if (value === '0') e.injectNow(RESET_CURSOR_COLOR);
++        else if (value === '1' && this.konsoleCursorColor !== undefined) e.injectNow(dynamicColor(12, this.konsoleCursorColor));
++        break;
++      default:
++        break; // AnimatingCursorEnabled
++    }
++  }
++
++  // ---- settings layers (PLAN-osc1337-osc50-control §4.1) -----------------
++
++  /** The tab's settings profile spec; undefined when it has none. */
++  get settingsProfile(): string | undefined {
++    return this.profile?.spec;
++  }
++
++  /** The tab's overrides, by full key (a copy). */
++  get settingsOverrides(): Settings {
++    return { ...this.overrides };
++  }
++
++  /** Changes one setting for this tab only: a §4.2 key, short or full, or `colors.<name>`. */
++  setOverride(name: string, value: unknown): Result<object> {
++    const r = setOverride(this.overrides, name, value);
++    if (!r.ok) return r;
++    this.overrides = r.overrides;
++    this.settingsChanged();
++    return { ok: true };
++  }
++
++  /** Removes one of this tab's overrides (or one colour of `colors`). */
++  unsetOverride(name: string): Result<object> {
++    const r = unsetOverride(this.overrides, name);
++    if (!r.ok) return r;
++    this.overrides = r.overrides;
++    this.settingsChanged();
++    return { ok: true };
++  }
++
++  /** Removes all of this tab's overrides. */
++  clearOverrides(): void {
++    this.overrides = {};
++    this.settingsChanged();
++  }
++
++  /**
++   * Switches this tab's settings profile (`''`: back to settings). The
++   * overrides for keys the new profile sets go; the others stay. An
++   * unknown or unreadable profile changes nothing.
++   */
++  switchProfile(spec: string): Promise<ProfileResult> {
++    const epoch = this.profileEpoch;
++    const run = this.profileQueue.then(async (): Promise<ProfileResult> => {
++      const r = await this.resolveProfile(spec);
++      // A reset while the file was being read wins.
++      if (r.ok && epoch === this.profileEpoch) {
++        this.overrides = overridesAfterProfileSwitch(this.overrides, r.values);
++        this.profile = spec ? { spec, values: r.values } : undefined;
++        this.profileVersion++;
++        this.settingsChanged();
++      }
++      return r;
++    });
++    this.profileQueue = run.catch(() => undefined);
++    return run;
++  }
++
++  /**
++   * OSC 1337 SetProfile (§6.3). Any output can send it, so a failure is only
++   * logged: never a reply, and never the file's contents (§9).
++   */
++  private async setProfileFromSequence(spec: string): Promise<void> {
++    try {
++      const r = await this.switchProfile(spec);
++      if (!r.ok) this.host.log.info(`Session ${this.number}: SetProfile ${JSON.stringify(sanitize(spec, 80))} ignored: ${r.error}: ${sanitize(r.message, 200)}`);
++    } catch (e) {
++      this.host.log.error(`Session ${this.number}: SetProfile: ${(e as Error).message}`);
++    }
++  }
++
++  private resolveProfile(spec: string): Promise<ProfileResult> {
++    return resolveProfileSpec(spec, { profiles: this.setting<unknown>('settingsProfiles', {}), readText: this.platform.readText && ((path) => this.platform.readText!(path)) });
++  }
++
++  /** The Switch Settings Profile quick pick: the defined names, None and From File…. */
++  profileChoices(): ProfilePick[] {
++    return profilePicks(this.setting<unknown>('settingsProfiles', {}), this.profile?.spec);
++  }
++
++  /**
++   * The settings changed (VS Code's event, §4.1): a profile from
++   * `codeGty.settingsProfiles` or `SETTINGS_PATH:` is resolved again, but not
++   * a `SETTINGS_INLINE:` snapshot. A tab that has switched keeps its own
++   * profile; one that has not (its profile is the one it started with)
++   * follows `codeGty.settingsProfile`. A profile that cannot be resolved any
++   * more keeps what it had. Resolves when the tab is up to date.
++   */
++  async settingsReloaded(): Promise<void> {
++    this.pushConfig();
++    const version = this.profileVersion;
++    const following = sameProfile(this.profile, this.startProfile);
++    const wanted = this.setting<unknown>('settingsProfile', '');
++    // What the tab started with, and what it shows now.
++    let start = this.startProfile;
++    if (following && typeof wanted === 'string') {
++      if (!wanted) start = undefined;
++      else if (wanted !== start?.spec || !isInlineSpec(wanted)) start = (await this.fresh(wanted, 'codeGty.settingsProfile')) ?? start;
++    } else if (start && !isInlineSpec(start.spec)) {
++      start = (await this.fresh(start.spec)) ?? start;
++    }
++    let profile = following ? start : this.profile;
++    if (!following && profile && !isInlineSpec(profile.spec)) profile = (await this.fresh(profile.spec)) ?? profile;
++    if (version !== this.profileVersion) return;
++    if (sameProfile(profile, this.profile) && sameProfile(start, this.startProfile)) return;
++    // A different spec is a switch, which removes the overrides it sets; edited contents are not.
++    if (profile && profile.spec !== this.profile?.spec) this.overrides = overridesAfterProfileSwitch(this.overrides, profile.values);
++    this.profile = profile;
++    this.startProfile = start;
++    this.settingsChanged();
++  }
++
++  /** A spec resolved again; undefined (with a warning) when it cannot be. */
++  private async fresh(spec: string, what = 'settings profile'): Promise<ActiveProfile | undefined> {
++    const r = await this.resolveProfile(spec);
++    if (r.ok) return { spec, values: r.values };
++    this.host.log.warn(`Session ${this.number}: ${what} ${JSON.stringify(sanitize(spec, 80))}: ${r.error}: ${sanitize(r.message, 200)}`);
++    return undefined;
++  }
++
++  /** A new session starts with `codeGty.settingsProfile`, and RIS comes back to it. */
++  private async startSettingsProfile(): Promise<void> {
++    const spec = this.setting<unknown>('settingsProfile', '');
++    if (typeof spec !== 'string' || !spec) return;
++    const r = await this.resolveProfile(spec);
++    if (!r.ok) {
++      this.host.log.warn(`codeGty.settingsProfile ${JSON.stringify(spec)}: ${r.message}`);
++      return;
++    }
++    this.startProfile = { spec, values: r.values };
++    this.profile = this.startProfile;
++  }
++
++  /** Back to the start profile with no overrides. True if that changed anything. */
++  private restoreStartSettings(): boolean {
++    this.profileEpoch++;
++    this.profileVersion++;
++    if (!Object.keys(this.overrides).length && sameProfile(this.profile, this.startProfile)) return false;
++    this.overrides = {};
++    this.profile = this.startProfile;
++    return true;
++  }
++
++  /**
++   * RIS: no overrides, and the profile the tab started with. Called from the
++   * engine's `reset` effect, which RIS fires and DECSTR does not.
++   */
++  private resetSettings(): void {
++    // This runs inside the engine's write: apply the config once it returns.
++    if (this.restoreStartSettings()) queueMicrotask(() => this.settingsChanged());
++  }
++
++  /**
++   * **Reset Terminal Settings**: the same as RIS for the tab's settings, with
++   * no reset of the screen (D-5-1).
++   */
++  resetTerminalSettings(): void {
++    if (this.restoreStartSettings()) this.settingsChanged();
++  }
++
++  /** Takes the settings layers back from a checkpoint. True if there were any. */
++  private restoreSettings(meta: SessionInfo['meta']): boolean {
++    this.overrides = profileValues(meta?.overrides).values;
++    this.profile = restoreProfile(meta?.profile);
++    this.startProfile = restoreProfile(meta?.startProfile);
++    return !!this.profile || Object.keys(this.overrides).length > 0;
++  }
++
++  private settingsChanged(): void {
++    this.pushConfig();
++    this.scheduleCheckpoint();
++    this.announceProfile();
++  }
++
++  /** Tells the title and the host when the tab's profile spec is not the one they last saw. */
++  private announceProfile(): void {
++    const spec = this.profile?.spec;
++    if (spec === this.announcedProfile) return;
++    this.announcedProfile = spec;
++    this.updateTitle();
++    try {
++      this.host.onProfileChanged?.(this, spec);
++    } catch (e) {
++      this.host.log.error(`Session ${this.number}: onProfileChanged: ${(e as Error).message}`);
++    }
++  }
++
+   // ---- actions -----------------------------------------------------------
+ 
+   /** Pastes through the host engine, which applies bracketed paste and Kitty paste events. */
+@@ -883,8 +1551,14 @@ export class TerminalSession implements SessionListener {
+     this.resolvePid();
+   }
+ 
++  /** The title the view shows: the tab's title, and its settings profile while one is active (§6.3). */
++  private get viewTitle(): string {
++    const label = this.profile ? profileLabel(this.profile.spec) : '';
++    return label ? `${this.title} \u2014 ${label}` : this.title;
++  }
++
+   private updateTitle(): void {
+-    this.view.title = this.title;
++    this.view.title = this.viewTitle;
+   }
+ 
+   private persist(): void {
+diff --git a/extension/src/core/platform.ts b/extension/src/core/platform.ts
+index 935f147..62374f4 100644
+--- a/extension/src/core/platform.ts
++++ b/extension/src/core/platform.ts
+@@ -5,6 +5,7 @@
+ 
+ import type { HostToWebview, WebviewConfig } from '../shared/messages';
+ import type { Platform as KeyPlatform } from '../shared/keys';
++import type { SettingsLayers } from './control';
+ 
+ export interface Disposable {
+   dispose(): void;
+@@ -53,8 +54,11 @@ export interface Platform {
+   setting<T>(key: string, fallback: T): T;
+   /** A `terminal.integrated.*` setting (the native app has its own equivalents). */
+   terminalSetting<T>(key: string, fallback: T): T;
+-  /** Everything the terminal page needs to draw and handle keys. */
+-  webviewConfig(): WebviewConfig;
++  /**
++   * Everything the terminal page needs to draw and handle keys. With
++   * `layers`, a tab's settings profile and overrides come before the settings.
++   */
++  webviewConfig(layers?: SettingsLayers): WebviewConfig;
+   readonly workspaceName: string | undefined;
+   readonly log: Logger;
+   readonly clipboard: { readText(): Promise<string>; writeText(text: string): Promise<void> };
+@@ -66,4 +70,26 @@ export interface Platform {
+   /** Shows that something is in progress (the status bar in VS Code) until `done`. */
+   progress(title: string): { report(message: string): void; done(): void };
+   openLink(kind: 'url' | 'file', text: string, cwd: string | undefined): Promise<void>;
++  /**
++   * OSC 1337 `SetColors=tab=`: shows a coloured dot as the tab's icon (`#rrggbb`),
++   * or the usual icon again (undefined). Hosts with no tabs do nothing.
++   */
++  setTabColor(view: TerminalView, color: string | undefined): void;
++  /**
++   * The text of a settings profile file on the machine the shell runs on
++   * (§6.2): an absolute path, a regular file of up to 1 MiB; throws why not.
++   * Absent: file specs fail.
++   */
++  readText?(path: string): Promise<string>;
++  /**
++   * The machine's hostname, for telling whether OSC 1337 `RemoteHost` is this
++   * machine. Absent: nothing counts as this machine.
++   */
++  hostname?(): string | undefined;
++  /**
++   * OSC 1337 `RequestAttention`: asks the window to attract the user's
++   * attention (critical until focused, informational once), or withdraws it
++   * (`none`). Absent where the host has no such thing (VS Code).
++   */
++  requestAttention?(kind: 'critical' | 'informational' | 'none'): void;
+ }
+diff --git a/extension/src/session.ts b/extension/src/session.ts
+index 4dd79d1..42800af 100644
+--- a/extension/src/session.ts
++++ b/extension/src/session.ts
+@@ -2,10 +2,12 @@
+ // shown in a webview panel, with VS Code providing settings, the clipboard,
+ // messages and progress.
+ 
++import * as os from 'node:os';
+ import * as vscode from 'vscode';
+ import type { Disposable, MessageItem, Platform, TerminalView } from './core/platform';
+ import { SessionHost as CoreHost, TerminalSession as CoreSession, CreateOptions } from './core/session';
+ import { openLink } from './links';
++import { readTextFile } from './readText';
+ import type { HostToWebview } from './shared/messages';
+ import { platformName, webviewConfig } from './terminalConfig';
+ 
+@@ -49,12 +51,28 @@ export function vscodePlatform(log: vscode.LogOutputChannel): Platform {
+       return { report: (m) => report?.(m), done };
+     },
+     openLink,
++    hostname: () => os.hostname(),
++    readText: readTextFile,
++    setTabColor: (view, color) => (view as PanelView).setTabColor(color),
+   };
+ }
+ 
+ /** A webview panel as the session's view. */
+ class PanelView implements TerminalView {
+-  constructor(readonly panel: vscode.WebviewPanel) {}
++  /** The usual icon, which a colour dot replaces. */
++  private defaultIcon: vscode.WebviewPanel['iconPath'];
++  constructor(readonly panel: vscode.WebviewPanel) {
++    this.defaultIcon = panel.iconPath;
++  }
++  /** `SetColors=tab=`: a dot of this colour (`#rrggbb`) as the tab's icon, or the usual icon (undefined). */
++  setTabColor(color: string | undefined): void {
++    if (color === undefined) {
++      this.panel.iconPath = this.defaultIcon;
++      return;
++    }
++    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="${color}"/></svg>`;
++    this.panel.iconPath = vscode.Uri.parse(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
++  }
+   get active(): boolean {
+     return this.panel.active;
+   }
+diff --git a/extension/src/manager.ts b/extension/src/manager.ts
+index cc79dca..d3d627f 100644
+--- a/extension/src/manager.ts
++++ b/extension/src/manager.ts
+@@ -31,6 +31,11 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+   private readonly sequenceEmitter = new vscode.EventEmitter<{ session: TerminalSession; sequence: UnknownSequence }>();
+   /** OSC and APC sequences libghostty-vt does not implement, for other extensions. */
+   readonly onDidReceiveSequence = this.sequenceEmitter.event;
++  private readonly userVarEmitter = new vscode.EventEmitter<{ session: TerminalSession; name: string; value: string }>();
++  /** OSC 1337 SetUserVar, for other extensions. */
++  readonly onDidChangeUserVar = this.userVarEmitter.event;
++  private readonly profileEmitter = new vscode.EventEmitter<{ session: TerminalSession; profile: string | undefined }>();
++  readonly onDidChangeSettingsProfile = this.profileEmitter.event;
+   readonly extensionUri: vscode.Uri;
+   readonly extensionVersion: string;
+   private module: WebAssembly.Module | undefined;
+@@ -52,13 +57,15 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+       this.openEmitter,
+       this.closeEmitter,
+       this.sequenceEmitter,
++      this.userVarEmitter,
++      this.profileEmitter,
+       this.statusItem,
+       vscode.window.onDidChangeActiveColorTheme((t) => {
+         const dark = t.kind === vscode.ColorThemeKind.Dark || t.kind === vscode.ColorThemeKind.HighContrast;
+         for (const s of this.sessions) s.colorSchemeChanged(dark);
+       }),
+       vscode.workspace.onDidChangeConfiguration((e) => {
+-        if (affectsWebview(e)) for (const s of this.sessions) s.pushConfig();
++        if (affectsWebview(e)) for (const s of this.sessions) void s.settingsReloaded().catch((err: Error) => this.log.error(`settings changed: ${err.message}`));
+       }),
+       vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleOrphanScan()),
+       vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleOrphanScan()),
+@@ -206,6 +213,14 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+     this.sequenceEmitter.fire({ session: s, sequence });
+   }
+ 
++  onProfileChanged(session: TerminalSession, profile: string | undefined): void {
++    this.profileEmitter.fire({ session, profile });
++  }
++
++  onUserVar(session: TerminalSession, name: string, value: string): void {
++    this.userVarEmitter.fire({ session, name, value });
++  }
++
+   /** Shows what the active terminal's program reports (OSC 7501) in the status bar. */
+   onStatusChanged(s: TerminalSession): void {
+     const active = this.activeSession;
+diff --git a/extension/src/api.ts b/extension/src/api.ts
+index cb06f43..47378ba 100644
+--- a/extension/src/api.ts
++++ b/extension/src/api.ts
+@@ -23,6 +23,10 @@ export interface GtyTerminal {
+   readonly cwd: string | undefined;
+   /** Exit code of the last command (OSC 133;D), if the shell reported one. */
+   readonly lastExitCode: number | undefined;
++  /** The variables the terminal's programs set with OSC 1337 `SetUserVar` (at most 64, each up to 4 KiB). */
++  readonly userVars: Readonly<Record<string, string>>;
++  /** The terminal's settings profile spec (`codeGty.settingsProfile` or one a program or command switched to); undefined when it has none. */
++  readonly settingsProfile: string | undefined;
+   /** The visible screen as plain text. */
+   readScreen(): string;
+   /** Screen and scrollback as plain text (last `lines` lines). */
+@@ -49,6 +53,10 @@ export interface CodeGtyApi {
+    * everything after `ESC ]`, raw. APC sequences come with `id` 'apc'.
+    */
+   readonly onDidReceiveSequence: vscode.Event<{ terminal: GtyTerminal; id: string; content: Uint8Array }>;
++  /** A program set a user variable with OSC 1337 `SetUserVar=<name>=<base64>` (also fires when it is set again to a new value). */
++  readonly onDidChangeUserVar: vscode.Event<{ terminal: GtyTerminal; name: string; value: string }>;
++  /** A terminal's settings profile changed: `OSC 1337 SetProfile`, a command, or a setting it follows. `profile` is the spec, undefined for none. */
++  readonly onDidChangeSettingsProfile: vscode.Event<{ terminal: GtyTerminal; profile: string | undefined }>;
+ }
+ 
+ export function createApi(manager: TerminalManager): CodeGtyApi {
+@@ -69,6 +77,12 @@ export function createApi(manager: TerminalManager): CodeGtyApi {
+         get lastExitCode() {
+           return s.lastExitCode;
+         },
++        get userVars() {
++          return s.userVariables;
++        },
++        get settingsProfile() {
++          return s.settingsProfile;
++        },
+         readScreen: () => s.screenText(),
+         readOutput: (lines) => s.recentOutput(lines),
+         lastCommandOutput: () => s.lastCommandOutput(),
+@@ -99,6 +113,10 @@ export function createApi(manager: TerminalManager): CodeGtyApi {
+       return s ? wrap(s) : undefined;
+     },
+     contributeEnvironment: (key, variables) => manager.contributeEnvironment(key, variables),
++    onDidChangeUserVar: (listener, thisArgs, disposables) =>
++      manager.onDidChangeUserVar(({ session, name, value }) => listener.call(thisArgs, { terminal: wrap(session), name, value }), undefined, disposables),
++    onDidChangeSettingsProfile: (listener, thisArgs, disposables) =>
++      manager.onDidChangeSettingsProfile(({ session, profile }) => listener.call(thisArgs, { terminal: wrap(session), profile }), undefined, disposables),
+     onDidReceiveSequence: (listener, thisArgs, disposables) =>
+       manager.onDidReceiveSequence(
+         ({ session, sequence }) => {
+diff --git a/extension/src/extension.ts b/extension/src/extension.ts
+index a29d586..79b5e3d 100644
+--- a/extension/src/extension.ts
++++ b/extension/src/extension.ts
+@@ -60,6 +60,33 @@ export function activate(context: vscode.ExtensionContext): CodeGtyApi {
+     await manager.restartSidecar();
+   });
+   register('codeGty.manageSessions', () => manageSessions(manager));
++  register(
++    'codeGty.switchSettingsProfile',
++    withActive(async (s) => {
++      const picks = s.profileChoices();
++      const choice = await vscode.window.showQuickPick(
++        picks.map((p) => ({ label: p.label, description: p.description, pick: p })),
++        { title: 'Switch Settings Profile', placeHolder: s.settingsProfile ? `Active: ${s.settingsProfile}` : 'No settings profile is active' },
++      );
++      if (!choice) return;
++      let spec = choice.pick.spec;
++      if (choice.pick.action === 'file') {
++        const files = await vscode.window.showOpenDialog({ canSelectMany: false, openLabel: 'Use as Settings Profile', filters: { 'JSON files': ['json', 'jsonc'] } });
++        const file = files?.[0];
++        if (!file) return;
++        // The file is read where the terminal runs; only a path there can be used.
++        if (file.scheme !== 'file') {
++          void vscode.window.showWarningMessage(`Settings profile: ${file.toString()} is not a file on the machine the terminal runs on.`);
++          return;
++        }
++        spec = `SETTINGS_PATH:${file.fsPath}`;
++      }
++      const r = await s.switchProfile(spec);
++      if (!r.ok) void vscode.window.showWarningMessage(`Settings profile: ${r.message}`);
++      else if (r.ignored.length) void vscode.window.showInformationMessage(`Settings profile: ignored ${r.ignored.join(', ')} (not a setting a terminal may change).`);
++    }),
++  );
++  register('codeGty.resetTerminalSettings', withActive((s) => s.resetTerminalSettings()));
+   register(
+     'codeGty.rename',
+     withActive(async (s) => {
+diff --git a/extension/package.json b/extension/package.json
+index b554ef9..f15718a 100644
+--- a/extension/package.json
++++ b/extension/package.json
+@@ -54,7 +54,9 @@
+       { "command": "codeGty.showRecentOutput", "title": "Show Recent Output (Accessible)", "category": "Ghostty" },
+       { "command": "codeGty.rename", "title": "Rename Terminal", "category": "Ghostty" },
+       { "command": "codeGty.restartSidecar", "title": "Restart PTY Sidecar", "category": "Ghostty" },
+-      { "command": "codeGty.manageSessions", "title": "Manage Sessions…", "category": "Ghostty" }
++      { "command": "codeGty.manageSessions", "title": "Manage Sessions…", "category": "Ghostty" },
++      { "command": "codeGty.switchSettingsProfile", "title": "Switch Settings Profile…", "category": "Ghostty" },
++      { "command": "codeGty.resetTerminalSettings", "title": "Reset Terminal Settings", "category": "Ghostty" }
+     ],
+     "menus": {
+       "webview/context": [
+@@ -144,6 +146,22 @@
+           "default": true,
+           "markdownDescription": "Keep terminal sessions running when the window reloads or closes, and reattach them when the workspace opens again (like tmux). Sessions live in a per-user sidecar daemon; **Ghostty: Manage Sessions…** lists them, opens one in this window (taking it from another) or kills it. When not set, follows `#terminal.integrated.enablePersistentSessions#`. Takes effect after a reload."
+         },
++        "codeGty.settingsProfiles": {
++          "type": "object",
++          "default": {},
++          "additionalProperties": { "type": "object" },
++          "markdownDescription": "Named settings profiles. Each is an object of settings, as in `settings.json`; only the appearance keys apply (`codeGty.fontFamily`, `codeGty.fontSize`, `codeGty.colors`, `codeGty.highlightCursorLine`, and the `terminal.integrated` font, cursor, scrollback, contrast and bell settings). A terminal takes one with **Ghostty: Switch Settings Profile…**, or a program can with `OSC 1337 ; SetProfile=<name>`. Example: `\"Presenter\": { \"codeGty.fontSize\": 22 }`."
++        },
++        "codeGty.settingsProfile": {
++          "type": "string",
++          "default": "",
++          "markdownDescription": "The settings profile new terminals start with, and terminals that have not switched follow: empty for none, a name from `#codeGty.settingsProfiles#`, `NAME:<name>`, `SETTINGS_PATH:<absolute path to a JSON file>`, `SETTINGS_PTR:<absolute path>:<JSON Pointer>` (an object inside the file), or `SETTINGS_INLINE:<base64 JSON>`. Files may have comments."
++        },
++        "codeGty.highlightCursorLine": {
++          "type": "boolean",
++          "default": false,
++          "markdownDescription": "Draw a band behind the row the cursor is on. A program can also turn it on for one terminal with the iTerm2 sequence `OSC 1337 ; HighlightCursorLine=yes`."
++        },
+         "codeGty.images": {
+           "type": "boolean",
+           "default": true,
+diff --git a/extension/native/platform.ts b/extension/native/platform.ts
+index 57579de..408df66 100644
+--- a/extension/native/platform.ts
++++ b/extension/native/platform.ts
+@@ -6,8 +6,34 @@ import { buildWebviewConfig, SettingsSection } from '../src/core/config';
+ import type { MessageItem, Platform } from '../src/core/platform';
+ import type { Boot } from './boot';
+ import { request, send } from './ipc';
++import { inBrowser } from './boot';
+ import { showMessage } from './ui';
+ 
++/** Browser mode: the page's title blinks until the window is focused (there is no window to flag). */
++let blink: { timer: ReturnType<typeof setInterval>; stop: () => void } | undefined;
++const MARK = '\u25cf ';
++
++function blinkTitle(on: boolean): void {
++  if (!on) {
++    blink?.stop();
++    return;
++  }
++  if (blink) return;
++  const strip = () => {
++    if (document.title.startsWith(MARK)) document.title = document.title.slice(MARK.length);
++  };
++  // Toggles a marker in front of whatever the title is now, so a title that changes meanwhile is kept.
++  const timer = setInterval(() => (document.title.startsWith(MARK) ? strip() : (document.title = MARK + document.title)), 800);
++  const stop = () => {
++    clearInterval(timer);
++    window.removeEventListener('focus', stop);
++    strip();
++    blink = undefined;
++  };
++  window.addEventListener('focus', stop);
++  blink = { timer, stop };
++}
++
+ export function nativePlatform(boot: Boot): Platform {
+   const read = (section: SettingsSection, key: string) => boot.settings[`${section}.${key}`];
+   const log = (level: 'info' | 'warn' | 'error') => (message: string) => {
+@@ -18,7 +44,7 @@ export function nativePlatform(boot: Boot): Platform {
+     os: boot.os,
+     setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
+     terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
+-    webviewConfig: () => buildWebviewConfig(read, boot.os),
++    webviewConfig: (layers) => buildWebviewConfig(read, boot.os, layers),
+     workspaceName: undefined,
+     log: { info: log('info'), warn: log('warn'), error: log('error') },
+     clipboard: {
+@@ -26,6 +52,16 @@ export function nativePlatform(boot: Boot): Platform {
+       writeText: async (text) => send({ type: 'clipboardWrite', text }),
+     },
+     windowFocused: () => document.hasFocus(),
++    hostname: () => boot.hostname,
++    readText: async (path) => {
++      const r = await request<{ text?: unknown; error?: unknown } | null>({ type: 'readText', path }, 10000);
++      if (typeof r?.text !== 'string') throw new Error(typeof r?.error === 'string' ? r.error : 'no answer');
++      return r.text;
++    },
++    requestAttention: (kind) => {
++      if (inBrowser) blinkTitle(kind !== 'none');
++      else send({ type: 'attention', kind });
++    },
+     colorScheme: () => (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'),
+     showMessage: <T extends MessageItem>(level: 'info' | 'warning', text: string, options: { modal?: boolean }, ...items: T[]) => {
+       // Not looking at the window: the desktop shows it too.
+@@ -34,6 +70,8 @@ export function nativePlatform(boot: Boot): Platform {
+     },
+     // The tab title already shows progress; the window has no status bar.
+     progress: () => ({ report: () => undefined, done: () => undefined }),
++    // No tabs in the native app: the colour has nowhere to go.
++    setTabColor: () => undefined,
+     openLink: async (kind, text) => {
+       // Web links only for now: with no editor, a file link has nowhere to open.
+       if (kind === 'url' && /^https?:\/\//i.test(text)) send({ type: 'open', url: text });
+diff --git a/extension/native/ipc.ts b/extension/native/ipc.ts
+index b86cb7c..63a9126 100644
+--- a/extension/native/ipc.ts
++++ b/extension/native/ipc.ts
+@@ -11,7 +11,11 @@ export type ToRust =
+   | { type: 'open'; url: string }
+   | { type: 'clipboardWrite'; text: string }
+   | { type: 'clipboardRead'; id: number }
++  /** A settings profile file (PLAN §6.2): the reply is `{ text }` or `{ error }`. The program refuses a relative path, a non-regular file and one over 1 MiB. */
++  | { type: 'readText'; id: number; path: string }
+   | { type: 'notify'; title: string; body: string }
++  /** The window flags itself (the taskbar, the dock) until focused (`critical`), once (`informational`), or stops (`none`). The app only: browser mode blinks the page's title instead. */
++  | { type: 'attention'; kind: 'critical' | 'informational' | 'none' }
+   | { type: 'log'; level: 'info' | 'warn' | 'error'; message: string }
+   /** Ends the app: the session is closed. */
+   | { type: 'quit' }
+@@ -63,7 +67,7 @@ let nextId = 1;
+ const waiting = new Map<number, (v: unknown) => void>();
+ const closeHandlers: (() => void)[] = [];
+ 
+-export function request<T>(m: { type: 'clipboardRead' }, timeoutMs = 5000): Promise<T | undefined> {
++export function request<T>(m: { type: 'clipboardRead' } | { type: 'readText'; path: string }, timeoutMs = 5000): Promise<T | undefined> {
+   const id = nextId++;
+   return new Promise((resolve) => {
+     const timer = setTimeout(() => {
+diff --git a/extension/test/conformance/realSession.ts b/extension/test/conformance/realSession.ts
+new file mode 100644
+index 0000000..1610214
+--- /dev/null
++++ b/extension/test/conformance/realSession.ts
+@@ -0,0 +1,184 @@
++// A real tab without a window: core/session.ts (the session code every UI
++// runs) on a real gty-sidecar, with a page that only acknowledges output and
++// reports fixed metrics. What the session writes to the PTY (replies) is
++// recorded. Shared by the conformance tests; not a test file itself.
++
++import { existsSync, readFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { buildWebviewConfig } from '../../src/core/config';
++import type { CreateOptions, SessionHost } from '../../src/core/session';
++import { TerminalSession } from '../../src/core/session';
++import type { Disposable, MessageItem, Platform, TerminalView } from '../../src/core/platform';
++import type { HostToWebview } from '../../src/shared/messages';
++import { readTextFile } from '../../src/readText';
++import { SidecarClient } from '../../src/sidecar';
++
++export const BIN =
++  process.env.GTY_SIDECAR ??
++  [join(__dirname, '../../../sidecar/target/debug/gty-sidecar'), join(__dirname, '../../../sidecar/target/release/gty-sidecar')].find(existsSync);
++export const REPO_ROOT = join(__dirname, '..', '..', '..');
++export const ENV = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: tmpdir(), TERM: 'xterm-256color', LANG: 'C.UTF-8' };
++
++const vtModule = new WebAssembly.Module(readFileSync(process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm')));
++
++/** The page: shows nothing, acknowledges every output message at once. */
++class AckingView implements TerminalView {
++  active = true;
++  visible = true;
++  title = '';
++  closed = false;
++  /** Everything the session posted to the page. */
++  posts: HostToWebview[] = [];
++  private onMsg: ((raw: unknown) => void) | undefined;
++  post(msg: HostToWebview): void {
++    this.posts.push(msg);
++    if (msg.type === 'output' && msg.ack) queueMicrotask(() => this.send({ type: 'ack', bytes: msg.data.length }));
++  }
++  reveal(): void {}
++  dispose(): void {
++    this.closed = true;
++  }
++  onMessage(fn: (raw: unknown) => void): Disposable {
++    this.onMsg = fn;
++    return { dispose: () => undefined };
++  }
++  onViewState(): Disposable {
++    return { dispose: () => undefined };
++  }
++  onDispose(): Disposable {
++    return { dispose: () => undefined };
++  }
++  send(msg: unknown): void {
++    this.onMsg?.(msg);
++  }
++}
++
++export interface RealSessionOptions {
++  command: string;
++  args: string[];
++  cwd: string;
++  env?: Record<string, string>;
++  /** Settings by full key, e.g. `codeGty.osc52`. */
++  settings?: Record<string, unknown>;
++  create?: CreateOptions;
++  /** Whether the window has focus (default true) and what it calls this machine. */
++  windowFocused?: boolean;
++  hostname?: string;
++  cols?: number;
++  rows?: number;
++  /** What the page reports in `resize`: cells in device pixels, and its pixel ratio. */
++  metrics: { cellWidth: number; cellHeight: number; dpr: number };
++}
++
++export interface RealSession {
++  session: TerminalSession;
++  client: SidecarClient;
++  /** Everything the session wrote to the PTY, one entry per write, as latin1 text. */
++  inputs: string[];
++  errors: string[];
++  /** What the session posted to the page (config, output, ...), in order. */
++  posts: HostToWebview[];
++  /** The colours it asked the platform to give the tab (undefined: the usual icon), in order. */
++  tabColors: (string | undefined)[];
++  /** The platform's side: clipboard writes, messages shown, window attention requests, links opened, user variable events, warnings logged. */
++  clipboard: string[];
++  messages: string[];
++  attention: string[];
++  links: { kind: string; text: string }[];
++  userVars: { name: string; value: string }[];
++  logs: string[];
++  /** The tab: whether it is in front (the test may change it). */
++  view: { active: boolean; title: string; send(msg: unknown): void };
++  dispose(): void;
++}
++
++export async function startRealSession(o: RealSessionOptions): Promise<RealSession> {
++  const settings = o.settings ?? {};
++  const read = (section: string, key: string) => settings[`${section}.${key}`];
++  const errors: string[] = [];
++  const logs: string[] = [];
++  const clipboard: string[] = [];
++  const messages: string[] = [];
++  const attention: string[] = [];
++  const links: { kind: string; text: string }[] = [];
++  const userVars: { name: string; value: string }[] = [];
++  const log = { info: () => undefined, warn: (m: string) => void logs.push(m), error: (m: string) => void errors.push(m) };
++  const client = new SidecarClient(BIN!);
++  await client.start();
++  const inputs: string[] = [];
++  const tabColors: (string | undefined)[] = [];
++  const input = client.input.bind(client);
++  client.input = (id: number, d: Uint8Array | string) => {
++    inputs.push(typeof d === 'string' ? d : Buffer.from(d).toString('latin1'));
++    input(id, d);
++  };
++  const platform: Platform = {
++    os: 'linux',
++    setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
++    terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
++    webviewConfig: (layers) => buildWebviewConfig(read, 'linux', layers),
++    workspaceName: undefined,
++    log,
++    clipboard: { readText: async () => '', writeText: async (t) => void clipboard.push(t) },
++    windowFocused: () => o.windowFocused ?? true,
++    colorScheme: () => 'dark',
++    showMessage: <T extends MessageItem>(_level: 'info' | 'warning', text: string) => {
++      messages.push(text);
++      return Promise.resolve<T | undefined>(undefined);
++    },
++    progress: () => ({ report: () => undefined, done: () => undefined }),
++    openLink: async (kind, text) => void links.push({ kind, text }),
++    hostname: () => o.hostname,
++    // As VS Code reads settings profile files.
++    readText: readTextFile,
++    requestAttention: (kind) => void attention.push(kind),
++    setTabColor: (_view, color) => void tabColors.push(color),
++  };
++  const host: SessionHost = {
++    platform,
++    extensionVersion: 'conformance',
++    log,
++    sidecar: async () => client,
++    vtModule: () => vtModule,
++    planLaunch: () => ({ shell: { command: o.command, args: o.args }, env: o.env ?? ENV, cwd: o.cwd, shellIntegration: false }),
++    onSessionFocused: () => undefined,
++    onSessionClosed: () => undefined,
++    onSequence: () => undefined,
++    onStatusChanged: () => undefined,
++    onUserVar: (_s, name, value) => void userVars.push({ name, value }),
++    reopen: () => undefined,
++    shuttingDown: false,
++  };
++  const view = new AckingView();
++  const session = new TerminalSession(host, view, 1, o.create ?? {}, false);
++  view.send({ type: 'ready' });
++  view.send({ type: 'resize', cols: o.cols ?? 100, rows: o.rows ?? 40, ...o.metrics });
++  return {
++    session,
++    client,
++    inputs,
++    errors,
++    posts: view.posts,
++    tabColors,
++    clipboard,
++    messages,
++    attention,
++    links,
++    userVars,
++    logs,
++    view,
++    dispose: () => {
++      session.kill();
++      client.dispose();
++    },
++  };
++}
++
++export async function until(cond: () => boolean, ms: number, what: string): Promise<void> {
++  const end = Date.now() + ms;
++  while (!cond()) {
++    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
++    await new Promise((r) => setTimeout(r, 20));
++  }
++}
+diff --git a/sidecar/src/native/boot.rs b/sidecar/src/native/boot.rs
+index 4627504..dd24a4d 100644
+--- a/sidecar/src/native/boot.rs
++++ b/sidecar/src/native/boot.rs
+@@ -85,6 +85,54 @@ pub fn read_settings(path: &Path) -> Value {
+     }
+ }
+ 
++/// The most a settings profile file may hold (PLAN-osc1337-osc50-control §6.2).
++pub const MAX_TEXT_FILE: u64 = 1024 * 1024;
++
++/// A settings profile file for the page's `readText` (§6.2, §9): an absolute
++/// path to a regular file of at most 1 MiB, as UTF-8 text. The error says why
++/// not. Only the page gets the text, and it applies only the keys a tab may
++/// change.
++pub fn read_text(path: &str) -> Result<String, String> {
++    use std::io::Read;
++    let p = Path::new(path);
++    // `Path::is_absolute` is per host OS: a Windows path is not one on Unix.
++    if !p.is_absolute() {
++        return Err("the path is not absolute".into());
++    }
++    let file_err = |e: io::Error| e.to_string();
++    if !std::fs::metadata(p).map_err(file_err)?.is_file() {
++        return Err("not a regular file".into());
++    }
++    let mut opts = std::fs::OpenOptions::new();
++    opts.read(true);
++    // Never block on a FIFO swapped in after the check.
++    #[cfg(unix)]
++    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
++    let file = opts.open(p).map_err(file_err)?;
++    let meta = file.metadata().map_err(file_err)?;
++    if !meta.is_file() {
++        return Err("not a regular file".into());
++    }
++    if meta.len() > MAX_TEXT_FILE {
++        return Err("larger than 1 MiB".into());
++    }
++    // One byte more than the limit shows a file that grew meanwhile.
++    let mut bytes = Vec::new();
++    file.take(MAX_TEXT_FILE + 1).read_to_end(&mut bytes).map_err(file_err)?;
++    if bytes.len() as u64 > MAX_TEXT_FILE {
++        return Err("larger than 1 MiB".into());
++    }
++    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".into())
++}
++
++/// The page's reply value for a `readText` request: `{ "text": … }` or `{ "error": … }`.
++pub fn read_text_reply(path: &str) -> Value {
++    match read_text(path) {
++        Ok(text) => json!({ "text": text }),
++        Err(error) => json!({ "error": error }),
++    }
++}
++
+ fn login_shell() -> String {
+     #[cfg(windows)]
+     {
+@@ -113,6 +161,25 @@ pub enum Mode {
+     Browser,
+ }
+ 
++/// This machine's hostname (the page compares OSC 1337 `RemoteHost` with it).
++fn hostname() -> String {
++    #[cfg(unix)]
++    {
++        let mut buf = [0u8; 256];
++        // SAFETY: the buffer is 256 bytes and gethostname writes at most that many, ending in NUL when it fits.
++        let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
++        if ok {
++            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
++            return String::from_utf8_lossy(&buf[..end]).into_owned();
++        }
++        String::new()
++    }
++    #[cfg(not(unix))]
++    {
++        std::env::var("COMPUTERNAME").unwrap_or_default()
++    }
++}
++
+ /// The page's start-up data (native/boot.ts): the bridge's address, and
+ /// what the session code needs to start a shell, or the session to claim
+ /// instead (`gty --attach`).
+@@ -129,6 +196,7 @@ pub fn boot(ws: &str, version: &str, shell_integration: &Path, mode: Mode, attac
+         "nodePlatform": node_platform,
+         "env": env,
+         "home": home,
++        "hostname": hostname(),
+         "shell": login_shell(),
+         "shellIntegrationDir": shell_integration,
+         "settings": read_settings(&settings_path),
+@@ -251,4 +319,51 @@ mod tests {
+         assert_eq!(viewer(&mut vec![], &json!({ "gty.viewer": "browser" })).unwrap().0, Viewer::Browser);
+         assert!(viewer(&mut vec![], &json!({ "gty.viewer": "tv" })).is_err());
+     }
++
++    #[test]
++    fn hostname_is_one_clean_line() {
++        let h = hostname();
++        assert!(!h.contains('\0') && !h.contains('\n'));
++        // On unix the kernel always has a name; the page compares RemoteHost with it.
++        #[cfg(unix)]
++        assert!(!h.is_empty());
++    }
++
++    fn temp(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("gty-readtext-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        dir.join(name)
++    }
++
++    #[test]
++    fn read_text_reads_a_regular_file() {
++        let f = temp("ok.json");
++        std::fs::write(&f, "// c\n{\"a\": 1,}\n").unwrap();
++        assert_eq!(read_text(f.to_str().unwrap()).unwrap(), "// c\n{\"a\": 1,}\n");
++        assert_eq!(read_text_reply(f.to_str().unwrap())["text"], "// c\n{\"a\": 1,}\n");
++    }
++
++    #[test]
++    fn read_text_caps_the_size_at_1_mib() {
++        let f = temp("big.json");
++        std::fs::write(&f, vec![b' '; MAX_TEXT_FILE as usize]).unwrap();
++        assert_eq!(read_text(f.to_str().unwrap()).unwrap().len() as u64, MAX_TEXT_FILE);
++        std::fs::write(&f, vec![b' '; MAX_TEXT_FILE as usize + 1]).unwrap();
++        assert_eq!(read_text(f.to_str().unwrap()).unwrap_err(), "larger than 1 MiB");
++        assert!(read_text_reply(f.to_str().unwrap())["error"].is_string());
++    }
++
++    #[test]
++    fn read_text_refuses_what_is_not_a_file_or_not_absolute() {
++        assert_eq!(read_text("work.json").unwrap_err(), "the path is not absolute");
++        assert_eq!(read_text("~/work.json").unwrap_err(), "the path is not absolute");
++        assert_eq!(read_text("./work.json").unwrap_err(), "the path is not absolute");
++        let dir = temp("dir");
++        std::fs::create_dir_all(&dir).unwrap();
++        assert_eq!(read_text(dir.to_str().unwrap()).unwrap_err(), "not a regular file");
++        assert!(read_text(temp("missing.json").to_str().unwrap()).is_err());
++        let bad = temp("bad.json");
++        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
++        assert_eq!(read_text(bad.to_str().unwrap()).unwrap_err(), "not UTF-8 text");
++    }
+ }
+diff --git a/sidecar/src/native/browser.rs b/sidecar/src/native/browser.rs
+index 9651d61..84900e5 100644
+--- a/sidecar/src/native/browser.rs
++++ b/sidecar/src/native/browser.rs
+@@ -36,6 +36,7 @@ enum FromPage {
+     Open { url: String },
+     ClipboardWrite { text: String },
+     ClipboardRead { id: u64 },
++    ReadText { id: u64, path: String },
+     Notify { title: String, body: String },
+     Log { level: String, message: String },
+     Quit,
+@@ -264,6 +265,12 @@ fn ipc(mut ws: tungstenite::WebSocket<Replay>, life: &Life) -> io::Result<()> {
+                     return Ok(());
+                 }
+             }
++            FromPage::ReadText { id, path } => {
++                let reply = serde_json::json!({ "type": "reply", "id": id, "value": boot::read_text_reply(&path) }).to_string();
++                if ws.send(Message::text(reply)).is_err() {
++                    return Ok(());
++                }
++            }
+             FromPage::Notify { title, body } => boot::notify(&title, &body),
+             FromPage::Log { level, message } => eprintln!("[gty {level}] {message}"),
+             FromPage::Quit => {
+diff --git a/app/src/main.rs b/app/src/main.rs
+index 7f4723e..54db6e6 100644
+--- a/app/src/main.rs
++++ b/app/src/main.rs
+@@ -26,7 +26,7 @@ use std::borrow::Cow;
+ use std::time::{Duration, Instant};
+ use tao::event::{Event, WindowEvent};
+ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+-use tao::window::WindowBuilder;
++use tao::window::{UserAttentionType, WindowBuilder};
+ use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
+ use wry::WebViewBuilder;
+ 
+@@ -40,7 +40,11 @@ enum FromPage {
+     Open { url: String },
+     ClipboardWrite { text: String },
+     ClipboardRead { id: u64 },
++    /// A settings profile file (PLAN-osc1337-osc50-control §6.2).
++    ReadText { id: u64, path: String },
+     Notify { title: String, body: String },
++    /// The window asks for attention: `critical`, `informational`, or `none` to stop.
++    Attention { kind: String },
+     Log { level: String, message: String },
+     Quit,
+     /// Browser mode only (sessions to end when the page is gone).
+@@ -51,6 +55,8 @@ enum UserEvent {
+     Page(FromPage),
+     /// The clipboard's text, for the page's ClipboardRead `id`.
+     ClipboardText { id: u64, text: String },
++    /// The reply to a page's ReadText `id`: `{ text }` or `{ error }`.
++    Reply { id: u64, value: serde_json::Value },
+ }
+ 
+ fn main() {
+@@ -239,7 +245,20 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+                         let _ = proxy.send_event(UserEvent::ClipboardText { id, text });
+                     });
+                 }
++                FromPage::ReadText { id, path } => {
++                    // Off the event loop: the file may be on a slow mount.
++                    let proxy = clipboard_proxy.clone();
++                    std::thread::spawn(move || {
++                        let _ = proxy.send_event(UserEvent::Reply { id, value: boot::read_text_reply(&path) });
++                    });
++                }
+                 FromPage::Notify { title, body } => boot::notify(&title, &body),
++                FromPage::Attention { kind } => match kind.as_str() {
++                    "critical" => window.request_user_attention(Some(UserAttentionType::Critical)),
++                    "informational" => window.request_user_attention(Some(UserAttentionType::Informational)),
++                    "none" => window.request_user_attention(None),
++                    _ => {}
++                },
+                 FromPage::Log { level, message } => eprintln!("[gty {level}] {message}"),
+                 FromPage::Quit => *control_flow = ControlFlow::Exit,
+                 FromPage::Session {} => {}
+@@ -247,6 +266,9 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+             Event::UserEvent(UserEvent::ClipboardText { id, text }) => {
+                 send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": text }));
+             }
++            Event::UserEvent(UserEvent::Reply { id, value }) => {
++                send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": value }));
++            }
+             _ => {}
+         }
+     });

@@ -2,7 +2,7 @@
 name = "gty-browser"
 # Keep in step with app/Cargo.toml: the page's files are unpacked into a
 # directory named after this version.
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "gty's browser mode on Linux: the terminal page in a web browser, for systems without WebKitGTK. Static: links nothing from the system"
 license = "MIT"

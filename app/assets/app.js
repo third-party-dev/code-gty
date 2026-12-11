@@ -45,6 +45,7 @@
   var nextId = 1;
   var waiting = /* @__PURE__ */ new Map();
   var closeHandlers = [];
+  var settingsHandlers = [];
   function request(m, timeoutMs = 5e3) {
     const id = nextId++;
     return new Promise((resolve) => {
@@ -62,6 +63,9 @@
   function onClose(fn) {
     closeHandlers.push(fn);
   }
+  function onSettings(fn) {
+    settingsHandlers.push(fn);
+  }
   function receive(e) {
     if (e.type === "reply") {
       const w = waiting.get(e.id);
@@ -69,6 +73,8 @@
       w?.(e.value);
     } else if (e.type === "close") {
       for (const fn of closeHandlers) fn();
+    } else if (e.type === "settings" && typeof e.settings === "object" && e.settings !== null && !Array.isArray(e.settings)) {
+      for (const fn of settingsHandlers) fn(e.settings);
     }
   }
   globalThis.__gtyEvent = receive;
@@ -222,7 +228,7 @@
     k.key = parts[parts.length - 1];
     return k.key ? k : void 0;
   }
-  function keyName(code, key2) {
+  function keyName(code, key3) {
     if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
     if (/^Digit[0-9]$/.test(code)) return code.slice(5);
     if (/^F[0-9]{1,2}$/.test(code)) return code.toLowerCase();
@@ -281,7 +287,7 @@
       case "End":
         return "end";
       default:
-        return key2.toLowerCase();
+        return key3.toLowerCase();
     }
   }
   function matches(spec, e) {
@@ -1987,14 +1993,14 @@
      * Installs `fn` in the function table under `key` (once per key) and
      * returns its table index, the value C sees as a function pointer.
      */
-    callback(key2, sig, fn) {
-      const existing = this.thunks.get(key2);
+    callback(key3, sig, fn) {
+      const existing = this.thunks.get(key3);
       if (existing !== void 0) return existing;
       const mod = new WebAssembly.Module(thunkModuleBytes(sig));
       const inst = new WebAssembly.Instance(mod, { e: { f: fn } });
       const index = this.table.grow(1);
       this.table.set(index, inst.exports.f);
-      this.thunks.set(key2, index);
+      this.thunks.set(key3, index);
       return index;
     }
     /** Calls a C function pointer (a table index) found in library memory. */
@@ -2004,10 +2010,10 @@
       return f(...args);
     }
     // ---- build info ----------------------------------------------------------
-    buildBool(key2) {
+    buildBool(key3) {
       return this.withScratch((take) => {
         const out = take(4);
-        const r = this.ex.ghostty_build_info(E.GhosttyBuildInfo[key2], out);
+        const r = this.ex.ghostty_build_info(E.GhosttyBuildInfo[key3], out);
         return r === OK && this.u8[out] !== 0;
       });
     }
@@ -2305,9 +2311,9 @@
             r = g = b = sample(row, x, 0);
             if (ctype === 4) a = sample(row, x, 1);
             else if (trns && trns.length >= 2) {
-              const key2 = trns[0] << 8 | trns[1];
+              const key3 = trns[0] << 8 | trns[1];
               const v = depth === 16 ? raw16(row, x, 0) : depth === 8 ? raw[row + x] : raw[row + (x * depth >> 3)] >> 8 - depth - (x * depth & 7) & (1 << depth) - 1;
-              if (v === key2) a = 0;
+              if (v === key3) a = 0;
             }
           } else {
             r = sample(row, x, 0);
@@ -2578,6 +2584,490 @@
     }
     installPngDecoder(vt2, opts.log);
     return vt2;
+  }
+
+  // vt/selection.ts
+  var TAG = {
+    active: E.GhosttyPointTag.ACTIVE,
+    viewport: E.GhosttyPointTag.VIEWPORT,
+    screen: E.GhosttyPointTag.SCREEN,
+    history: E.GhosttyPointTag.HISTORY
+  };
+  function writePoint(vt2, p, space, c) {
+    const dv = vt2.dv;
+    dv.setInt32(p + S.GhosttyPoint.f.tag, TAG[space], true);
+    const v = p + S.GhosttyPoint.f.value + S.GhosttyPointValue.f.coordinate;
+    dv.setUint16(v + S.GhosttyPointCoordinate.f.x, c.x, true);
+    dv.setUint32(v + S.GhosttyPointCoordinate.f.y, c.y, true);
+  }
+  function gridRef(term2, space, c) {
+    const vt2 = term2.vt;
+    return vt2.withScratch((take) => {
+      const pt = take(S.GhosttyPoint.size);
+      writePoint(vt2, pt, space, c);
+      const out = take(S.GhosttyGridRef.size);
+      const r = vt2.ex.ghostty_terminal_grid_ref(term2.handle, pt, out);
+      return r === OK ? vt2.copyOut(out, S.GhosttyGridRef.size) : void 0;
+    });
+  }
+  function refPoint(term2, ref, space) {
+    const vt2 = term2.vt;
+    return vt2.withScratch((take) => {
+      const rp = take(ref.length);
+      vt2.u8.set(ref, rp);
+      const out = take(S.GhosttyPointCoordinate.size);
+      const r = vt2.ex.ghostty_terminal_point_from_grid_ref(term2.handle, rp, TAG[space], out);
+      if (r !== OK) return void 0;
+      return { x: vt2.dv.getUint16(out + S.GhosttyPointCoordinate.f.x, true), y: vt2.dv.getUint32(out + S.GhosttyPointCoordinate.f.y, true) };
+    });
+  }
+  function hyperlinkAt(term2, c) {
+    const ref = gridRef(term2, "viewport", c);
+    if (!ref) return void 0;
+    const vt2 = term2.vt;
+    return vt2.withScratch((take) => {
+      const rp = take(ref.length);
+      vt2.u8.set(ref, rp);
+      const w = take(4);
+      let r = vt2.ex.ghostty_grid_ref_hyperlink_uri(rp, 0, 0, w);
+      if (r === NO_VALUE) return void 0;
+      const need = vt2.dv.getUint32(w, true);
+      if (!need) return void 0;
+      const buf = take(need, 1);
+      r = vt2.ex.ghostty_grid_ref_hyperlink_uri(rp, buf, need, w);
+      return r === OK ? dec.decode(vt2.u8.subarray(buf, buf + vt2.dv.getUint32(w, true))) : void 0;
+    });
+  }
+  function selEnds(term2, sel, space) {
+    const f = S.GhosttySelection.f;
+    const start = refPoint(term2, sel.subarray(f.start, f.start + S.GhosttyGridRef.size), space);
+    const end = refPoint(term2, sel.subarray(f.end, f.end + S.GhosttyGridRef.size), space);
+    if (!start || !end) return void 0;
+    return { start, end, rectangle: sel[f.rectangle] !== 0 };
+  }
+  function selCall(term2, fill) {
+    const vt2 = term2.vt;
+    return vt2.withScratch((take) => {
+      const out = take(S.GhosttySelection.size);
+      const r = fill(take, out);
+      if (r === NO_VALUE) return void 0;
+      vt2.check(r, "select");
+      return vt2.copyOut(out, S.GhosttySelection.size);
+    });
+  }
+  function codepoints(vt2, take, chars) {
+    if (!chars) return [0, 0];
+    const cps = [...chars].map((c) => c.codePointAt(0));
+    const p = take(cps.length * 4, 4);
+    cps.forEach((cp, i) => vt2.dv.setUint32(p + i * 4, cp, true));
+    return [p, cps.length];
+  }
+  function selectWord(term2, space, c, separators) {
+    const ref = gridRef(term2, space, c);
+    if (!ref) return void 0;
+    const vt2 = term2.vt;
+    return selCall(term2, (take, out) => {
+      const s = S.GhosttyTerminalSelectWordOptions;
+      const o = vt2.sized(take(s.size), s.size);
+      vt2.u8.set(ref, o + s.f.ref);
+      const [p, n] = codepoints(vt2, take, separators);
+      vt2.dv.setUint32(o + s.f.boundary_codepoints, p, true);
+      vt2.dv.setUint32(o + s.f.boundary_codepoints_len, n, true);
+      return vt2.ex.ghostty_terminal_select_word(term2.handle, o, out);
+    });
+  }
+  function selectAll(term2) {
+    return selCall(term2, (_take, out) => term2.vt.ex.ghostty_terminal_select_all(term2.handle, out));
+  }
+  function selectOutput(term2, space, c) {
+    const ref = gridRef(term2, space, c);
+    if (!ref) return void 0;
+    const vt2 = term2.vt;
+    return selCall(term2, (take, out) => {
+      const rp = take(ref.length);
+      vt2.u8.set(ref, rp);
+      return vt2.ex.ghostty_terminal_select_output(term2.handle, rp, out);
+    });
+  }
+  function setSelection(term2, sel) {
+    const vt2 = term2.vt;
+    vt2.withScratch((take) => {
+      let p = 0;
+      if (sel) {
+        p = take(sel.length);
+        vt2.u8.set(sel, p);
+      }
+      vt2.check(vt2.ex.ghostty_terminal_set(term2.handle, E.GhosttyTerminalOption.SELECTION, p), "set selection");
+    });
+  }
+  function getSelection(term2) {
+    const vt2 = term2.vt;
+    return vt2.withScratch((take) => {
+      const out = take(S.GhosttySelection.size);
+      const r = vt2.ex.ghostty_terminal_get(term2.handle, E.GhosttyTerminalData.SELECTION, out);
+      return r === OK ? vt2.copyOut(out, S.GhosttySelection.size) : void 0;
+    });
+  }
+  function format(term2, opts = {}) {
+    const vt2 = term2.vt;
+    const f = vt2.construct("formatter_new", (slot) => vt2.ex.ghostty_formatter_terminal_new(0, slot, term2.handle));
+    try {
+      return vt2.withScratch((take) => {
+        const FO = E.GhosttyFormatterOption;
+        const v = take(4);
+        vt2.dv.setInt32(v, E.GhosttyFormatterFormat[(opts.format ?? "plain").toUpperCase()], true);
+        vt2.check(vt2.ex.ghostty_formatter_set(f, FO.EMIT, v), "formatter emit");
+        const b = take(1);
+        vt2.u8[b] = opts.trim === false ? 0 : 1;
+        vt2.check(vt2.ex.ghostty_formatter_set(f, FO.TRIM, b), "formatter trim");
+        const u = take(1);
+        vt2.u8[u] = opts.unwrap ? 1 : 0;
+        vt2.check(vt2.ex.ghostty_formatter_set(f, FO.UNWRAP, u), "formatter unwrap");
+        if (opts.selection) {
+          const sp = take(opts.selection.length);
+          vt2.u8.set(opts.selection, sp);
+          vt2.check(vt2.ex.ghostty_formatter_set(f, FO.SELECTION, sp), "formatter selection");
+        }
+        const outPtr = take(4);
+        const outLen = take(4);
+        vt2.check(vt2.ex.ghostty_formatter_format_alloc(f, 0, outPtr, outLen), "formatter_format");
+        const p = vt2.dv.getUint32(outPtr, true);
+        const n = vt2.dv.getUint32(outLen, true);
+        const s = vt2.text(p, n);
+        vt2.freeLib(p, n);
+        return s;
+      });
+    } finally {
+      vt2.ex.ghostty_formatter_free(f);
+    }
+  }
+  var GT = E.GhosttySelectionGestureEventType;
+  var GO = E.GhosttySelectionGestureEventOption;
+  var SelectionGesture = class {
+    constructor(vt2, term2) {
+      this.vt = vt2;
+      this.term = term2;
+      this.gesture = vt2.construct("selection_gesture_new", (slot) => vt2.ex.ghostty_selection_gesture_new(0, slot));
+      const ev = (type) => vt2.construct("gesture_event_new", (slot) => vt2.ex.ghostty_selection_gesture_event_new(0, slot, type));
+      this.events = { press: ev(GT.PRESS), release: ev(GT.RELEASE), drag: ev(GT.DRAG), tick: ev(GT.AUTOSCROLL_TICK) };
+    }
+    gesture;
+    events;
+    disposed = false;
+    setOpt(ev, opt, write, size) {
+      const vt2 = this.vt;
+      vt2.withScratch((take) => {
+        const p = take(size);
+        write(p);
+        vt2.check(vt2.ex.ghostty_selection_gesture_event_set(ev, opt, p), `gesture option ${opt}`);
+      });
+    }
+    setCommon(ev, o) {
+      const vt2 = this.vt;
+      if (o.ref) this.setOpt(ev, GO.REF, (p) => vt2.u8.set(o.ref, p), S.GhosttyGridRef.size);
+      if (o.x !== void 0 && o.y !== void 0) {
+        this.setOpt(
+          ev,
+          GO.POSITION,
+          (p) => {
+            vt2.dv.setFloat64(p + S.GhosttySurfacePosition.f.x, o.x, true);
+            vt2.dv.setFloat64(p + S.GhosttySurfacePosition.f.y, o.y, true);
+          },
+          S.GhosttySurfacePosition.size
+        );
+      }
+      if (o.rectangle !== void 0) this.setOpt(ev, GO.RECTANGLE, (p) => vt2.u8[p] = o.rectangle ? 1 : 0, 1);
+      if (o.geometry) {
+        const g = o.geometry;
+        const f = S.GhosttySelectionGestureGeometry.f;
+        this.setOpt(
+          ev,
+          GO.GEOMETRY,
+          (p) => {
+            const dv = vt2.dv;
+            dv.setUint32(p + f.columns, g.columns, true);
+            dv.setUint32(p + f.cell_width, Math.max(1, Math.round(g.cellWidth)), true);
+            dv.setUint32(p + f.padding_left, Math.max(0, Math.round(g.paddingLeft)), true);
+            dv.setUint32(p + f.screen_height, Math.max(1, Math.round(g.screenHeight)), true);
+          },
+          S.GhosttySelectionGestureGeometry.size
+        );
+      }
+      if (o.separators !== void 0) {
+        vt2.withScratch((take) => {
+          const [cp, n] = codepoints(vt2, take, o.separators);
+          const s = take(8, 4);
+          vt2.dv.setUint32(s, cp, true);
+          vt2.dv.setUint32(s + 4, n, true);
+          vt2.check(vt2.ex.ghostty_selection_gesture_event_set(ev, GO.WORD_BOUNDARY_CODEPOINTS, s), "gesture separators");
+        });
+      }
+    }
+    run(ev) {
+      const vt2 = this.vt;
+      return vt2.withScratch((take) => {
+        const out = take(S.GhosttySelection.size);
+        const r = vt2.ex.ghostty_selection_gesture_event(this.gesture, this.term.handle, ev, out);
+        if (r === NO_VALUE) return void 0;
+        vt2.check(r, "selection_gesture_event");
+        return vt2.copyOut(out, S.GhosttySelection.size);
+      });
+    }
+    /**
+     * A button press. Repeat clicks count when they come within
+     * `repeatIntervalMs` and `repeatDistance` pixels of the previous one; the
+     * library's defaults for both are zero, which disables double clicks.
+     */
+    press(o) {
+      const vt2 = this.vt;
+      const ev = this.events.press;
+      this.setCommon(ev, o);
+      this.setOpt(ev, GO.TIME_NS, (p) => vt2.dv.setBigUint64(p, BigInt(Math.round(o.timeMs * 1e6)), true), 8);
+      this.setOpt(ev, GO.REPEAT_INTERVAL_NS, (p) => vt2.dv.setBigUint64(p, BigInt(Math.round((o.repeatIntervalMs ?? 500) * 1e6)), true), 8);
+      this.setOpt(ev, GO.REPEAT_DISTANCE, (p) => vt2.dv.setFloat64(p, o.repeatDistance ?? 6, true), 8);
+      if (o.behaviors) {
+        const B = E.GhosttySelectionGestureBehavior;
+        const f = S.GhosttySelectionGestureBehaviors.f;
+        const val = (b) => B[b.toUpperCase()];
+        this.setOpt(
+          ev,
+          GO.BEHAVIORS,
+          (p) => {
+            vt2.dv.setInt32(p + f.single_click, val(o.behaviors[0]), true);
+            vt2.dv.setInt32(p + f.double_click, val(o.behaviors[1]), true);
+            vt2.dv.setInt32(p + f.triple_click, val(o.behaviors[2]), true);
+          },
+          S.GhosttySelectionGestureBehaviors.size
+        );
+      }
+      return this.run(ev);
+    }
+    drag(o) {
+      this.setCommon(this.events.drag, o);
+      return this.run(this.events.drag);
+    }
+    release(ref) {
+      if (ref) this.setCommon(this.events.release, { ref });
+      this.run(this.events.release);
+    }
+    /** Scrolls one row in the autoscroll direction and continues the drag. */
+    autoscrollTick(o) {
+      const vt2 = this.vt;
+      const ev = this.events.tick;
+      this.setCommon(ev, o);
+      this.setOpt(
+        ev,
+        GO.VIEWPORT,
+        (p) => {
+          vt2.dv.setUint16(p + S.GhosttyPointCoordinate.f.x, o.viewport.x, true);
+          vt2.dv.setUint32(p + S.GhosttyPointCoordinate.f.y, o.viewport.y, true);
+        },
+        S.GhosttyPointCoordinate.size
+      );
+      return this.run(ev);
+    }
+    /** 'up' or 'down' while the pointer is dragged past an edge. */
+    get autoscroll() {
+      const vt2 = this.vt;
+      const v = vt2.withScratch((take) => {
+        const p = take(4);
+        const r = vt2.ex.ghostty_selection_gesture_get(this.gesture, this.term.handle, E.GhosttySelectionGestureData.AUTOSCROLL, p);
+        return r === OK ? vt2.dv.getInt32(p, true) : 0;
+      });
+      return v === 1 ? "up" : v === 2 ? "down" : "none";
+    }
+    get dragged() {
+      const vt2 = this.vt;
+      return vt2.withScratch((take) => {
+        const p = take(1);
+        return vt2.ex.ghostty_selection_gesture_get(this.gesture, this.term.handle, E.GhosttySelectionGestureData.DRAGGED, p) === OK && vt2.u8[p] !== 0;
+      });
+    }
+    get clickCount() {
+      const vt2 = this.vt;
+      return vt2.withScratch((take) => {
+        const p = take(1);
+        return vt2.ex.ghostty_selection_gesture_get(this.gesture, this.term.handle, E.GhosttySelectionGestureData.CLICK_COUNT, p) === OK ? vt2.u8[p] : 0;
+      });
+    }
+    reset() {
+      this.vt.ex.ghostty_selection_gesture_reset(this.gesture, this.term.handle);
+    }
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      for (const ev of Object.values(this.events)) this.vt.ex.ghostty_selection_gesture_event_free(ev);
+      this.vt.ex.ghostty_selection_gesture_free(this.gesture, this.term.isDisposed ? 0 : this.term.handle);
+    }
+  };
+
+  // vt/tracked.ts
+  function trackedRefsSupported(vt2) {
+    const ex = vt2.ex;
+    return ["ghostty_terminal_grid_ref_track", "ghostty_tracked_grid_ref_point", "ghostty_tracked_grid_ref_has_value", "ghostty_tracked_grid_ref_free"].every((n) => typeof ex[n] === "function");
+  }
+  var TAG2 = {
+    active: E.GhosttyPointTag.ACTIVE,
+    screen: E.GhosttyPointTag.SCREEN,
+    history: E.GhosttyPointTag.HISTORY
+  };
+  var TrackedRef = class _TrackedRef {
+    constructor(vt2, handle2) {
+      this.vt = vt2;
+      this.handle = handle2;
+    }
+    handle;
+    /** Tracks the cell at `c` of `space` ('active' or 'screen'); undefined when it is outside the grid. */
+    static track(term2, space, c) {
+      const vt2 = term2.vt;
+      if (term2.isDisposed || !trackedRefsSupported(vt2)) return void 0;
+      const handle2 = vt2.withScratch((take) => {
+        const p = take(S.GhosttyPoint.size);
+        vt2.u8.fill(0, p, p + S.GhosttyPoint.size);
+        writePoint(vt2, p, space, c);
+        const out = take(4, 4);
+        return vt2.ex.ghostty_terminal_grid_ref_track(term2.handle, p, out) === OK ? vt2.dv.getUint32(out, true) : 0;
+      });
+      return handle2 ? new _TrackedRef(vt2, handle2) : void 0;
+    }
+    /** False once its row is gone (erased or trimmed), or after `dispose`. */
+    get alive() {
+      return this.handle !== 0 && this.vt.ex.ghostty_tracked_grid_ref_has_value(this.handle) === 1;
+    }
+    /** Where the cell is now, in `space`; undefined if it is gone or not in that space (history, say, for 'active'). */
+    point(space) {
+      if (!this.handle) return void 0;
+      const vt2 = this.vt;
+      return vt2.withScratch((take) => {
+        const out = take(S.GhosttyPointCoordinate.size, 4);
+        if (vt2.ex.ghostty_tracked_grid_ref_point(this.handle, TAG2[space], out) !== OK) return void 0;
+        return { x: vt2.dv.getUint16(out + S.GhosttyPointCoordinate.f.x, true), y: vt2.dv.getUint32(out + S.GhosttyPointCoordinate.f.y, true) };
+      });
+    }
+    dispose() {
+      if (!this.handle) return;
+      this.vt.ex.ghostty_tracked_grid_ref_free(this.handle);
+      this.handle = 0;
+    }
+  };
+
+  // vt/annotations.ts
+  var MAX_ANNOTATIONS = 256;
+  var MAX_ANNOTATION_TEXT = 1024;
+  var MAX_ANNOTATION_CELLS = 4096;
+  function cleanAnnotationText(s) {
+    let t = s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "").trim();
+    if (t.length > MAX_ANNOTATION_TEXT) {
+      let end = MAX_ANNOTATION_TEXT;
+      const last = t.charCodeAt(end - 1);
+      if (last >= 55296 && last <= 56319) end--;
+      t = t.slice(0, end);
+    }
+    return t;
+  }
+  var AnnotationSet = class {
+    constructor(max = MAX_ANNOTATIONS) {
+      this.max = max;
+    }
+    entries = /* @__PURE__ */ new Map();
+    get size() {
+      return this.entries.size;
+    }
+    has(id) {
+      return this.entries.has(id);
+    }
+    /** Adds an annotation (a repeated id replaces the earlier one). Returns the ids dropped to stay within the cap. */
+    add(ref, a) {
+      this.entries.get(a.id)?.ref.dispose();
+      this.entries.delete(a.id);
+      this.entries.set(a.id, { ...a, ref });
+      const dropped = [];
+      while (this.entries.size > this.max) {
+        const oldest = this.entries.keys().next().value;
+        this.entries.get(oldest).ref.dispose();
+        this.entries.delete(oldest);
+        dropped.push(oldest);
+      }
+      return dropped;
+    }
+    remove(ids) {
+      for (const id of ids) {
+        this.entries.get(id)?.ref.dispose();
+        this.entries.delete(id);
+      }
+    }
+    /** Drops the annotations whose row is gone (erased or trimmed from the scrollback). Returns their ids. */
+    prune() {
+      const gone = [];
+      for (const [id, e] of this.entries) {
+        if (!e.ref.alive) {
+          e.ref.dispose();
+          this.entries.delete(id);
+          gone.push(id);
+        }
+      }
+      return gone;
+    }
+    /**
+     * Where each one is now, oldest first, with the column it is in now (a
+     * resize reflows the text, so it is not always the column it began in).
+     * Those with no position (not on the primary screen) are left out.
+     */
+    placed() {
+      const out = [];
+      for (const e of this.entries.values()) {
+        const p = e.ref.point("screen");
+        if (p) out.push({ id: e.id, col: p.x, length: e.length, text: e.text, hidden: e.hidden, y: p.y });
+      }
+      return out;
+    }
+    clear() {
+      for (const e of this.entries.values()) e.ref.dispose();
+      this.entries.clear();
+    }
+    dispose() {
+      this.clear();
+    }
+  };
+  function segmentsInView(placed, cols, rows, offset) {
+    const out = [];
+    for (const a of placed) {
+      const first = Math.min(a.col, cols - 1);
+      const lastRow = a.y + Math.floor((first + a.length - 1) / cols);
+      if (lastRow < offset || a.y >= offset + rows) continue;
+      for (let y = Math.max(a.y, offset); y <= Math.min(lastRow, offset + rows - 1); y++) {
+        const k = y - a.y;
+        const start = k === 0 ? first : 0;
+        const end = Math.min(cols - 1, first + a.length - 1 - k * cols);
+        if (end >= start) out.push({ id: a.id, y: y - offset, start, end, text: a.text });
+      }
+    }
+    return out;
+  }
+  function trimToInk(segments, ink) {
+    const out = [];
+    for (const s of segments) {
+      for (let x = s.end; x >= s.start; x--) {
+        const w = ink(s.y, x);
+        if (w > 0) {
+          out.push({ ...s, end: Math.max(x, Math.min(s.end, x + w - 1)) });
+          break;
+        }
+      }
+    }
+    return out;
+  }
+  function placeFromBottom(term2, anchor, items, set3, cols) {
+    const bottom = anchor.point("screen");
+    anchor.dispose();
+    if (!bottom) return;
+    for (const i of items) {
+      const y = bottom.y - i.fromBottom;
+      if (y < 0) continue;
+      const col = Math.min(i.col, cols - 1);
+      const ref = TrackedRef.track(term2, "screen", { x: col, y });
+      if (ref) set3.add(ref, { id: i.id, col, length: Math.min(Math.max(1, i.length), MAX_ANNOTATION_CELLS), text: cleanAnnotationText(i.text), hidden: !!i.hidden });
+    }
   }
 
   // vt/input.ts
@@ -3019,321 +3509,6 @@
     return s.replace(/\s+$/, "");
   }
 
-  // vt/selection.ts
-  var TAG = {
-    active: E.GhosttyPointTag.ACTIVE,
-    viewport: E.GhosttyPointTag.VIEWPORT,
-    screen: E.GhosttyPointTag.SCREEN,
-    history: E.GhosttyPointTag.HISTORY
-  };
-  function writePoint(vt2, p, space, c) {
-    const dv = vt2.dv;
-    dv.setInt32(p + S.GhosttyPoint.f.tag, TAG[space], true);
-    const v = p + S.GhosttyPoint.f.value + S.GhosttyPointValue.f.coordinate;
-    dv.setUint16(v + S.GhosttyPointCoordinate.f.x, c.x, true);
-    dv.setUint32(v + S.GhosttyPointCoordinate.f.y, c.y, true);
-  }
-  function gridRef(term2, space, c) {
-    const vt2 = term2.vt;
-    return vt2.withScratch((take) => {
-      const pt = take(S.GhosttyPoint.size);
-      writePoint(vt2, pt, space, c);
-      const out = take(S.GhosttyGridRef.size);
-      const r = vt2.ex.ghostty_terminal_grid_ref(term2.handle, pt, out);
-      return r === OK ? vt2.copyOut(out, S.GhosttyGridRef.size) : void 0;
-    });
-  }
-  function refPoint(term2, ref, space) {
-    const vt2 = term2.vt;
-    return vt2.withScratch((take) => {
-      const rp = take(ref.length);
-      vt2.u8.set(ref, rp);
-      const out = take(S.GhosttyPointCoordinate.size);
-      const r = vt2.ex.ghostty_terminal_point_from_grid_ref(term2.handle, rp, TAG[space], out);
-      if (r !== OK) return void 0;
-      return { x: vt2.dv.getUint16(out + S.GhosttyPointCoordinate.f.x, true), y: vt2.dv.getUint32(out + S.GhosttyPointCoordinate.f.y, true) };
-    });
-  }
-  function hyperlinkAt(term2, c) {
-    const ref = gridRef(term2, "viewport", c);
-    if (!ref) return void 0;
-    const vt2 = term2.vt;
-    return vt2.withScratch((take) => {
-      const rp = take(ref.length);
-      vt2.u8.set(ref, rp);
-      const w = take(4);
-      let r = vt2.ex.ghostty_grid_ref_hyperlink_uri(rp, 0, 0, w);
-      if (r === NO_VALUE) return void 0;
-      const need = vt2.dv.getUint32(w, true);
-      if (!need) return void 0;
-      const buf = take(need, 1);
-      r = vt2.ex.ghostty_grid_ref_hyperlink_uri(rp, buf, need, w);
-      return r === OK ? dec.decode(vt2.u8.subarray(buf, buf + vt2.dv.getUint32(w, true))) : void 0;
-    });
-  }
-  function selEnds(term2, sel, space) {
-    const f = S.GhosttySelection.f;
-    const start = refPoint(term2, sel.subarray(f.start, f.start + S.GhosttyGridRef.size), space);
-    const end = refPoint(term2, sel.subarray(f.end, f.end + S.GhosttyGridRef.size), space);
-    if (!start || !end) return void 0;
-    return { start, end, rectangle: sel[f.rectangle] !== 0 };
-  }
-  function selCall(term2, fill) {
-    const vt2 = term2.vt;
-    return vt2.withScratch((take) => {
-      const out = take(S.GhosttySelection.size);
-      const r = fill(take, out);
-      if (r === NO_VALUE) return void 0;
-      vt2.check(r, "select");
-      return vt2.copyOut(out, S.GhosttySelection.size);
-    });
-  }
-  function codepoints(vt2, take, chars) {
-    if (!chars) return [0, 0];
-    const cps = [...chars].map((c) => c.codePointAt(0));
-    const p = take(cps.length * 4, 4);
-    cps.forEach((cp, i) => vt2.dv.setUint32(p + i * 4, cp, true));
-    return [p, cps.length];
-  }
-  function selectWord(term2, space, c, separators) {
-    const ref = gridRef(term2, space, c);
-    if (!ref) return void 0;
-    const vt2 = term2.vt;
-    return selCall(term2, (take, out) => {
-      const s = S.GhosttyTerminalSelectWordOptions;
-      const o = vt2.sized(take(s.size), s.size);
-      vt2.u8.set(ref, o + s.f.ref);
-      const [p, n] = codepoints(vt2, take, separators);
-      vt2.dv.setUint32(o + s.f.boundary_codepoints, p, true);
-      vt2.dv.setUint32(o + s.f.boundary_codepoints_len, n, true);
-      return vt2.ex.ghostty_terminal_select_word(term2.handle, o, out);
-    });
-  }
-  function selectAll(term2) {
-    return selCall(term2, (_take, out) => term2.vt.ex.ghostty_terminal_select_all(term2.handle, out));
-  }
-  function selectOutput(term2, space, c) {
-    const ref = gridRef(term2, space, c);
-    if (!ref) return void 0;
-    const vt2 = term2.vt;
-    return selCall(term2, (take, out) => {
-      const rp = take(ref.length);
-      vt2.u8.set(ref, rp);
-      return vt2.ex.ghostty_terminal_select_output(term2.handle, rp, out);
-    });
-  }
-  function setSelection(term2, sel) {
-    const vt2 = term2.vt;
-    vt2.withScratch((take) => {
-      let p = 0;
-      if (sel) {
-        p = take(sel.length);
-        vt2.u8.set(sel, p);
-      }
-      vt2.check(vt2.ex.ghostty_terminal_set(term2.handle, E.GhosttyTerminalOption.SELECTION, p), "set selection");
-    });
-  }
-  function getSelection(term2) {
-    const vt2 = term2.vt;
-    return vt2.withScratch((take) => {
-      const out = take(S.GhosttySelection.size);
-      const r = vt2.ex.ghostty_terminal_get(term2.handle, E.GhosttyTerminalData.SELECTION, out);
-      return r === OK ? vt2.copyOut(out, S.GhosttySelection.size) : void 0;
-    });
-  }
-  function format(term2, opts = {}) {
-    const vt2 = term2.vt;
-    const f = vt2.construct("formatter_new", (slot) => vt2.ex.ghostty_formatter_terminal_new(0, slot, term2.handle));
-    try {
-      return vt2.withScratch((take) => {
-        const FO = E.GhosttyFormatterOption;
-        const v = take(4);
-        vt2.dv.setInt32(v, E.GhosttyFormatterFormat[(opts.format ?? "plain").toUpperCase()], true);
-        vt2.check(vt2.ex.ghostty_formatter_set(f, FO.EMIT, v), "formatter emit");
-        const b = take(1);
-        vt2.u8[b] = opts.trim === false ? 0 : 1;
-        vt2.check(vt2.ex.ghostty_formatter_set(f, FO.TRIM, b), "formatter trim");
-        const u = take(1);
-        vt2.u8[u] = opts.unwrap ? 1 : 0;
-        vt2.check(vt2.ex.ghostty_formatter_set(f, FO.UNWRAP, u), "formatter unwrap");
-        if (opts.selection) {
-          const sp = take(opts.selection.length);
-          vt2.u8.set(opts.selection, sp);
-          vt2.check(vt2.ex.ghostty_formatter_set(f, FO.SELECTION, sp), "formatter selection");
-        }
-        const outPtr = take(4);
-        const outLen = take(4);
-        vt2.check(vt2.ex.ghostty_formatter_format_alloc(f, 0, outPtr, outLen), "formatter_format");
-        const p = vt2.dv.getUint32(outPtr, true);
-        const n = vt2.dv.getUint32(outLen, true);
-        const s = vt2.text(p, n);
-        vt2.freeLib(p, n);
-        return s;
-      });
-    } finally {
-      vt2.ex.ghostty_formatter_free(f);
-    }
-  }
-  var GT = E.GhosttySelectionGestureEventType;
-  var GO = E.GhosttySelectionGestureEventOption;
-  var SelectionGesture = class {
-    constructor(vt2, term2) {
-      this.vt = vt2;
-      this.term = term2;
-      this.gesture = vt2.construct("selection_gesture_new", (slot) => vt2.ex.ghostty_selection_gesture_new(0, slot));
-      const ev = (type) => vt2.construct("gesture_event_new", (slot) => vt2.ex.ghostty_selection_gesture_event_new(0, slot, type));
-      this.events = { press: ev(GT.PRESS), release: ev(GT.RELEASE), drag: ev(GT.DRAG), tick: ev(GT.AUTOSCROLL_TICK) };
-    }
-    gesture;
-    events;
-    disposed = false;
-    setOpt(ev, opt, write, size) {
-      const vt2 = this.vt;
-      vt2.withScratch((take) => {
-        const p = take(size);
-        write(p);
-        vt2.check(vt2.ex.ghostty_selection_gesture_event_set(ev, opt, p), `gesture option ${opt}`);
-      });
-    }
-    setCommon(ev, o) {
-      const vt2 = this.vt;
-      if (o.ref) this.setOpt(ev, GO.REF, (p) => vt2.u8.set(o.ref, p), S.GhosttyGridRef.size);
-      if (o.x !== void 0 && o.y !== void 0) {
-        this.setOpt(
-          ev,
-          GO.POSITION,
-          (p) => {
-            vt2.dv.setFloat64(p + S.GhosttySurfacePosition.f.x, o.x, true);
-            vt2.dv.setFloat64(p + S.GhosttySurfacePosition.f.y, o.y, true);
-          },
-          S.GhosttySurfacePosition.size
-        );
-      }
-      if (o.rectangle !== void 0) this.setOpt(ev, GO.RECTANGLE, (p) => vt2.u8[p] = o.rectangle ? 1 : 0, 1);
-      if (o.geometry) {
-        const g = o.geometry;
-        const f = S.GhosttySelectionGestureGeometry.f;
-        this.setOpt(
-          ev,
-          GO.GEOMETRY,
-          (p) => {
-            const dv = vt2.dv;
-            dv.setUint32(p + f.columns, g.columns, true);
-            dv.setUint32(p + f.cell_width, Math.max(1, Math.round(g.cellWidth)), true);
-            dv.setUint32(p + f.padding_left, Math.max(0, Math.round(g.paddingLeft)), true);
-            dv.setUint32(p + f.screen_height, Math.max(1, Math.round(g.screenHeight)), true);
-          },
-          S.GhosttySelectionGestureGeometry.size
-        );
-      }
-      if (o.separators !== void 0) {
-        vt2.withScratch((take) => {
-          const [cp, n] = codepoints(vt2, take, o.separators);
-          const s = take(8, 4);
-          vt2.dv.setUint32(s, cp, true);
-          vt2.dv.setUint32(s + 4, n, true);
-          vt2.check(vt2.ex.ghostty_selection_gesture_event_set(ev, GO.WORD_BOUNDARY_CODEPOINTS, s), "gesture separators");
-        });
-      }
-    }
-    run(ev) {
-      const vt2 = this.vt;
-      return vt2.withScratch((take) => {
-        const out = take(S.GhosttySelection.size);
-        const r = vt2.ex.ghostty_selection_gesture_event(this.gesture, this.term.handle, ev, out);
-        if (r === NO_VALUE) return void 0;
-        vt2.check(r, "selection_gesture_event");
-        return vt2.copyOut(out, S.GhosttySelection.size);
-      });
-    }
-    /**
-     * A button press. Repeat clicks count when they come within
-     * `repeatIntervalMs` and `repeatDistance` pixels of the previous one; the
-     * library's defaults for both are zero, which disables double clicks.
-     */
-    press(o) {
-      const vt2 = this.vt;
-      const ev = this.events.press;
-      this.setCommon(ev, o);
-      this.setOpt(ev, GO.TIME_NS, (p) => vt2.dv.setBigUint64(p, BigInt(Math.round(o.timeMs * 1e6)), true), 8);
-      this.setOpt(ev, GO.REPEAT_INTERVAL_NS, (p) => vt2.dv.setBigUint64(p, BigInt(Math.round((o.repeatIntervalMs ?? 500) * 1e6)), true), 8);
-      this.setOpt(ev, GO.REPEAT_DISTANCE, (p) => vt2.dv.setFloat64(p, o.repeatDistance ?? 6, true), 8);
-      if (o.behaviors) {
-        const B = E.GhosttySelectionGestureBehavior;
-        const f = S.GhosttySelectionGestureBehaviors.f;
-        const val = (b) => B[b.toUpperCase()];
-        this.setOpt(
-          ev,
-          GO.BEHAVIORS,
-          (p) => {
-            vt2.dv.setInt32(p + f.single_click, val(o.behaviors[0]), true);
-            vt2.dv.setInt32(p + f.double_click, val(o.behaviors[1]), true);
-            vt2.dv.setInt32(p + f.triple_click, val(o.behaviors[2]), true);
-          },
-          S.GhosttySelectionGestureBehaviors.size
-        );
-      }
-      return this.run(ev);
-    }
-    drag(o) {
-      this.setCommon(this.events.drag, o);
-      return this.run(this.events.drag);
-    }
-    release(ref) {
-      if (ref) this.setCommon(this.events.release, { ref });
-      this.run(this.events.release);
-    }
-    /** Scrolls one row in the autoscroll direction and continues the drag. */
-    autoscrollTick(o) {
-      const vt2 = this.vt;
-      const ev = this.events.tick;
-      this.setCommon(ev, o);
-      this.setOpt(
-        ev,
-        GO.VIEWPORT,
-        (p) => {
-          vt2.dv.setUint16(p + S.GhosttyPointCoordinate.f.x, o.viewport.x, true);
-          vt2.dv.setUint32(p + S.GhosttyPointCoordinate.f.y, o.viewport.y, true);
-        },
-        S.GhosttyPointCoordinate.size
-      );
-      return this.run(ev);
-    }
-    /** 'up' or 'down' while the pointer is dragged past an edge. */
-    get autoscroll() {
-      const vt2 = this.vt;
-      const v = vt2.withScratch((take) => {
-        const p = take(4);
-        const r = vt2.ex.ghostty_selection_gesture_get(this.gesture, this.term.handle, E.GhosttySelectionGestureData.AUTOSCROLL, p);
-        return r === OK ? vt2.dv.getInt32(p, true) : 0;
-      });
-      return v === 1 ? "up" : v === 2 ? "down" : "none";
-    }
-    get dragged() {
-      const vt2 = this.vt;
-      return vt2.withScratch((take) => {
-        const p = take(1);
-        return vt2.ex.ghostty_selection_gesture_get(this.gesture, this.term.handle, E.GhosttySelectionGestureData.DRAGGED, p) === OK && vt2.u8[p] !== 0;
-      });
-    }
-    get clickCount() {
-      const vt2 = this.vt;
-      return vt2.withScratch((take) => {
-        const p = take(1);
-        return vt2.ex.ghostty_selection_gesture_get(this.gesture, this.term.handle, E.GhosttySelectionGestureData.CLICK_COUNT, p) === OK ? vt2.u8[p] : 0;
-      });
-    }
-    reset() {
-      this.vt.ex.ghostty_selection_gesture_reset(this.gesture, this.term.handle);
-    }
-    dispose() {
-      if (this.disposed) return;
-      this.disposed = true;
-      for (const ev of Object.values(this.events)) this.vt.ex.ghostty_selection_gesture_event_free(ev);
-      this.vt.ex.ghostty_selection_gesture_free(this.gesture, this.term.isDisposed ? 0 : this.term.handle);
-    }
-  };
-
   // vt/terminal.ts
   var O = E.GhosttyTerminalOption;
   var D = E.GhosttyTerminalData;
@@ -3481,14 +3656,14 @@
         }
       });
     }
-    setCursorDefaults(style, blink) {
+    setCursorDefaults(style, blink2) {
       const v = { bar: E.GhosttyCursorStyle.BAR, block: E.GhosttyCursorStyle.BLOCK, underline: E.GhosttyCursorStyle.UNDERLINE }[style];
       this.vt.withScratch((take) => {
         const p = take(4);
         this.vt.dv.setInt32(p, v, true);
         this.set(O.DEFAULT_CURSOR_STYLE, p, "set cursor style");
       });
-      this.setBool(O.DEFAULT_CURSOR_BLINK, blink);
+      this.setBool(O.DEFAULT_CURSOR_BLINK, blink2);
     }
     /** XTVERSION and ENQ replies are read by the library after the callback returns, so they live in our own allocations. */
     setReplyStrings(xtversion, answerback) {
@@ -3504,9 +3679,9 @@
     setEffects(effects) {
       this.effects = effects;
       const vt2 = this.vt;
-      const has = (k) => effects[k] !== void 0;
-      const reg = (opt, enabled, key2, sig, fn) => {
-        this.set(opt, enabled ? vt2.callback(key2, sig, fn) : 0, `set effect ${key2}`);
+      const has2 = (k) => effects[k] !== void 0;
+      const reg = (opt, enabled, key3, sig, fn) => {
+        this.set(opt, enabled ? vt2.callback(key3, sig, fn) : 0, `set effect ${key3}`);
       };
       const v = (n) => ["i32", ...Array(n - 1).fill("i32")];
       const call = (ud, f, fallback) => {
@@ -3521,20 +3696,20 @@
       };
       reg(
         O.WRITE_PTY,
-        has("writePty"),
+        has2("writePty"),
         "write_pty",
         { params: v(4) },
         (_t, ud, ptr, len) => call(ud, (t) => t.effects.writePty?.(vt2.copyOut(ptr >>> 0, len >>> 0)), void 0)
       );
-      reg(O.BELL, has("bell"), "bell", { params: v(2) }, (_t, ud) => call(ud, (t) => t.effects.bell?.(), void 0));
+      reg(O.BELL, has2("bell"), "bell", { params: v(2) }, (_t, ud) => call(ud, (t) => t.effects.bell?.(), void 0));
       reg(
         O.TITLE_CHANGED,
-        has("titleChanged"),
+        has2("titleChanged"),
         "title",
         { params: v(2) },
         (_t, ud) => call(ud, (t) => t.effects.titleChanged?.(t.title), void 0)
       );
-      reg(O.PWD_CHANGED, has("pwdChanged"), "pwd", { params: v(2) }, (_t, ud) => call(ud, (t) => t.effects.pwdChanged?.(t.pwd), void 0));
+      reg(O.PWD_CHANGED, has2("pwdChanged"), "pwd", { params: v(2) }, (_t, ud) => call(ud, (t) => t.effects.pwdChanged?.(t.pwd), void 0));
       reg(
         O.XTVERSION,
         true,
@@ -3545,7 +3720,7 @@
       reg(O.ENQUIRY, true, "enquiry", { params: v(3) }, (out, _t, ud) => call(ud, (t) => t.writeReplyString(out >>> 0, 1), void 0));
       reg(
         O.SIZE,
-        has("size"),
+        has2("size"),
         "size",
         { params: v(3), result: "i32" },
         (_t, ud, out) => call(
@@ -3567,7 +3742,7 @@
       );
       reg(
         O.COLOR_SCHEME,
-        has("colorScheme"),
+        has2("colorScheme"),
         "color_scheme",
         { params: v(3), result: "i32" },
         (_t, ud, out) => call(
@@ -3583,7 +3758,7 @@
       );
       reg(
         O.DEVICE_ATTRIBUTES,
-        has("deviceAttributes"),
+        has2("deviceAttributes"),
         "device_attributes",
         { params: v(3), result: "i32" },
         (_t, ud, out) => call(
@@ -3612,21 +3787,21 @@
       );
       reg(
         O.CLIPBOARD_WRITE,
-        has("clipboardWrite"),
+        has2("clipboardWrite"),
         "clipboard_write",
         { params: v(3) },
         (_t, ud, req) => call(ud, (t) => t.onClipboardWrite(req >>> 0), void 0)
       );
       reg(
         O.CLIPBOARD_READ,
-        has("clipboardRead"),
+        has2("clipboardRead"),
         "clipboard_read",
         { params: v(3) },
         (_t, ud, req) => call(ud, (t) => t.onClipboardRead(req >>> 0), void 0)
       );
       reg(
         O.DESKTOP_NOTIFICATION,
-        has("desktopNotification"),
+        has2("desktopNotification"),
         "notification",
         { params: v(3) },
         (_t, ud, p) => call(
@@ -3640,7 +3815,7 @@
       );
       reg(
         O.PROGRESS_REPORT,
-        has("progressReport"),
+        has2("progressReport"),
         "progress",
         { params: v(3) },
         (_t, ud, p) => call(
@@ -3655,7 +3830,7 @@
       );
       reg(
         O.PROGRAM_STATUS,
-        has("programStatus"),
+        has2("programStatus"),
         "program_status",
         { params: v(3) },
         (_t, ud, p) => call(
@@ -3679,7 +3854,7 @@
       );
       reg(
         O.UNKNOWN_SEQUENCE,
-        has("unknownSequence"),
+        has2("unknownSequence"),
         "unknown",
         { params: v(3) },
         (_t, ud, p) => call(
@@ -3707,14 +3882,14 @@
       );
       reg(
         O.RENDER_HOLD,
-        has("renderHold"),
+        has2("renderHold"),
         "render_hold",
         { params: v(3) },
         (_t, ud, held) => call(ud, (t) => t.effects.renderHold?.(held !== 0), void 0)
       );
       reg(
         O.SEMANTIC_PROMPT,
-        has("semanticPrompt"),
+        has2("semanticPrompt"),
         "semantic_prompt",
         { params: v(3) },
         (_t, ud, p) => call(
@@ -3736,10 +3911,10 @@
           void 0
         )
       );
-      reg(O.RESET, has("reset"), "reset", { params: v(2) }, (_t, ud) => call(ud, (t) => t.effects.reset?.(), void 0));
+      reg(O.RESET, has2("reset"), "reset", { params: v(2) }, (_t, ud) => call(ud, (t) => t.effects.reset?.(), void 0));
       reg(
         O.RESIZE_WINDOW,
-        has("resizeWindow"),
+        has2("resizeWindow"),
         "resize_window",
         { params: v(3) },
         (_t, ud, p) => call(
@@ -3899,22 +4074,22 @@
     }
     scrollViewport(to) {
       const vt2 = this.vt;
-      const T = E.GhosttyTerminalScrollViewportTag;
+      const T2 = E.GhosttyTerminalScrollViewportTag;
       vt2.withScratch((take) => {
         const s = S.GhosttyTerminalScrollViewport;
         const p = take(s.size);
         const dv = vt2.dv;
         const val = p + s.f.value;
-        if ("top" in to) dv.setInt32(p, T.TOP, true);
-        else if ("bottom" in to) dv.setInt32(p, T.BOTTOM, true);
+        if ("top" in to) dv.setInt32(p, T2.TOP, true);
+        else if ("bottom" in to) dv.setInt32(p, T2.BOTTOM, true);
         else if ("delta" in to) {
-          dv.setInt32(p, T.DELTA, true);
+          dv.setInt32(p, T2.DELTA, true);
           dv.setInt32(val, Math.trunc(to.delta), true);
         } else if ("row" in to) {
-          dv.setInt32(p, T.ROW, true);
+          dv.setInt32(p, T2.ROW, true);
           dv.setUint32(val, Math.max(0, Math.trunc(to.row)), true);
         } else {
-          dv.setInt32(p, T.DELTA_PROMPT, true);
+          dv.setInt32(p, T2.DELTA_PROMPT, true);
           dv.setInt32(val, Math.trunc(to.prompts), true);
         }
         vt2.check(vt2.ex.ghostty_terminal_scroll_viewport(this.handle, p), "scroll_viewport");
@@ -4312,11 +4487,11 @@
     prev() {
       return this.vt.ex.ghostty_search_select_prev(this.handle) === OK;
     }
-    u32(key2) {
+    u32(key3) {
       const vt2 = this.vt;
       return vt2.withScratch((take) => {
         const p = take(4);
-        return vt2.ex.ghostty_search_get(this.handle, key2, p) === OK ? vt2.dv.getUint32(p, true) : void 0;
+        return vt2.ex.ghostty_search_get(this.handle, key3, p) === OK ? vt2.dv.getUint32(p, true) : void 0;
       });
     }
     get total() {
@@ -4943,6 +5118,7 @@
 
   // term/renderer.ts
   var IMAGE_PLACEHOLDER = 1109742;
+  var CURSOR_LINE_MIX = 0.12;
   var css = (c) => `#${c.toString(16).padStart(6, "0")}`;
   function luminance(c) {
     const ch = (v) => {
@@ -4963,8 +5139,8 @@
   var contrastCache = /* @__PURE__ */ new Map();
   function ensureContrast(fg, bg, ratio) {
     if (ratio <= 1 || contrast(fg, bg) >= ratio) return fg;
-    const key2 = `${fg},${bg},${ratio}`;
-    const hit = contrastCache.get(key2);
+    const key3 = `${fg},${bg},${ratio}`;
+    const hit = contrastCache.get(key3);
     if (hit !== void 0) return hit;
     const target = luminance(bg) > 0.5 ? 0 : 16777215;
     let lo = 0;
@@ -4976,7 +5152,7 @@
     }
     const out = mix(fg, target, hi);
     if (contrastCache.size > 4096) contrastCache.clear();
-    contrastCache.set(key2, out);
+    contrastCache.set(key3, out);
     return out;
   }
   function makeCanvas(w, h) {
@@ -4994,16 +5170,16 @@
     clear() {
       this.map.clear();
     }
-    get(key2, make2) {
-      let g = this.map.get(key2);
+    get(key3, make2) {
+      let g = this.map.get(key3);
       if (g) {
-        this.map.delete(key2);
-        this.map.set(key2, g);
+        this.map.delete(key3);
+        this.map.set(key3, g);
         return g;
       }
       g = make2();
       if (this.map.size >= this.max) this.map.delete(this.map.keys().next().value);
-      this.map.set(key2, g);
+      this.map.set(key3, g);
       return g;
     }
   };
@@ -5029,6 +5205,7 @@
     lastCursorRow;
     lastHighlightRows = /* @__PURE__ */ new Set();
     lastHoverRow;
+    lastAnnotationRows = /* @__PURE__ */ new Set();
     blinkRows = /* @__PURE__ */ new Set();
     hadImages = false;
     needFull = true;
@@ -5137,7 +5314,10 @@
         for (const h of state2.highlights) redraw.add(h.y);
         if (this.lastHoverRow !== void 0) redraw.add(this.lastHoverRow);
         if (state2.hover) redraw.add(state2.hover.y);
+        for (const y of this.lastAnnotationRows) redraw.add(y);
+        for (const a of state2.annotations) redraw.add(a.y);
       }
+      this.lastAnnotationRows = new Set(state2.annotations.map((a) => a.y));
       this.lastHighlightRows = new Set(state2.highlights.map((h) => h.y));
       this.lastHoverRow = state2.hover?.y;
       this.lastCursorRow = cursor.y;
@@ -5147,21 +5327,28 @@
         list.push(h);
         byRow.set(h.y, list);
       }
+      const marksByRow = /* @__PURE__ */ new Map();
+      for (const a of state2.annotations) {
+        const list = marksByRow.get(a.y) ?? [];
+        list.push(a);
+        marksByRow.set(a.y, list);
+      }
       const layers = (l) => state2.images.filter((i) => i.layer === l).sort((a, b) => a.z - b.z);
       if (full) for (const img of layers(0)) this.drawImage(img);
-      const blink = /* @__PURE__ */ new Set();
+      const blink2 = /* @__PURE__ */ new Set();
       for (const y of [...redraw].sort((a, b) => a - b)) {
         const row = this.rows[y];
         if (!row) continue;
-        if (this.drawRowBackground(row, cols, byRow.get(y))) blink.add(y);
+        const band = this.opts.highlightCursorLine && cursor.visible && cursor.y === y;
+        if (this.drawRowBackground(row, cols, byRow.get(y), band)) blink2.add(y);
       }
       if (full) for (const img of layers(1)) this.drawImage(img);
       for (const y of redraw) {
         const row = this.rows[y];
-        if (row) this.drawRowText(row, cols, state2, cursor);
+        if (row) this.drawRowText(row, cols, state2, cursor, marksByRow.get(y));
       }
       if (full) for (const img of layers(2)) this.drawImage(img);
-      this.blinkRows = blink;
+      this.blinkRows = blink2;
       if (cursor.y !== void 0 && cursor.x !== void 0 && redraw.has(cursor.y)) this.drawCursor(cursor, state2);
       if (full) {
         ctx.fillStyle = css(this.pal.background);
@@ -5197,13 +5384,13 @@
       return { fg, bg, bgSet };
     }
     /** Returns true if the row has blinking text. */
-    drawRowBackground(row, cols, highlights) {
+    drawRowBackground(row, cols, highlights, band = false) {
       const ctx = this.ctx;
       const m = this.metrics;
       const y0 = row.y * m.cellH;
-      ctx.fillStyle = css(this.pal.background);
+      ctx.fillStyle = css(band ? mix(this.pal.background, this.pal.foreground, CURSOR_LINE_MIX) : this.pal.background);
       ctx.fillRect(0, y0, cols * m.cellW, m.cellH);
-      let blink = false;
+      let blink2 = false;
       let runStart = 0;
       let runColor;
       const flush = (end) => {
@@ -5216,7 +5403,7 @@
         const c = row.cells[x];
         let color;
         if (c) {
-          if (c.flags & 8 /* Blink */) blink = true;
+          if (c.flags & 8 /* Blink */) blink2 = true;
           const { bg, bgSet } = this.colors(c);
           if (bgSet) color = bg;
         }
@@ -5231,9 +5418,9 @@
         ctx.fillStyle = css(h.current ? this.pal.findMatch : this.pal.findMatchHighlight);
         ctx.fillRect(h.start * m.cellW, y0, (h.end - h.start + 1) * m.cellW, m.cellH);
       }
-      return blink;
+      return blink2;
     }
-    drawRowText(row, cols, state2, cursor) {
+    drawRowText(row, cols, state2, cursor, marks) {
       const m = this.metrics;
       const y0 = row.y * m.cellH;
       for (let x = 0; x < cols; x++) {
@@ -5248,6 +5435,7 @@
         const hidden = c.flags & 32 /* Invisible */ || c.flags & 8 /* Blink */ && !state2.blinkOn;
         const alpha = c.flags & 4 /* Faint */ ? 0.5 : 1;
         if (c.text && !hidden) this.drawText(c, x, y0, span, color, alpha);
+        if (marks?.some((a) => x >= a.start && x <= a.end)) this.drawAnnotationMark(x, y0, span, color, alpha);
         const hovered = state2.hover && state2.hover.y === row.y && x >= state2.hover.start && x <= state2.hover.end;
         if (c.underline !== 0 /* None */ || c.flags & (64 /* Strikethrough */ | 128 /* Overline */) || hovered) {
           if (c.underlineColor !== void 0 && c.underline !== 0 /* None */) color = c.underlineColor;
@@ -5269,8 +5457,8 @@
       }
       const bold = !!(c.flags & 1 /* Bold */);
       const italic = !!(c.flags & 2 /* Italic */);
-      const key2 = `${c.text}\0${bold ? 1 : 0}${italic ? 1 : 0}${span}\0${color}`;
-      const g = this.glyphs.get(key2, () => {
+      const key3 = `${c.text}\0${bold ? 1 : 0}${italic ? 1 : 0}${span}\0${color}`;
+      const g = this.glyphs.get(key3, () => {
         const pad = m.cellW;
         const w = m.cellW * span + pad * 2;
         const canvas = makeCanvas(w, m.cellH);
@@ -5286,6 +5474,23 @@
       ctx.globalAlpha = alpha;
       ctx.drawImage(g.canvas, x * m.cellW - g.pad, y0);
       ctx.globalAlpha = 1;
+    }
+    /** The dotted underline under annotated cells. Its dots line up from one cell to the next. */
+    drawAnnotationMark(x, y0, span, color, alpha) {
+      const ctx = this.ctx;
+      const m = this.metrics;
+      const x0 = x * m.cellW;
+      const x1 = x0 + m.cellW * span;
+      const t = m.lineW;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = css(color);
+      for (let px = x0 - x0 % (t * 2); px < x1; px += t * 2) {
+        const from = Math.max(px, x0);
+        const to = Math.min(px + t, x1);
+        if (to > from) ctx.fillRect(from, y0 + m.underlineY, to - from, t);
+      }
+      ctx.restore();
     }
     drawDecorations(c, x, y0, span, ulColor, color, alpha, hovered) {
       const ctx = this.ctx;
@@ -5482,8 +5687,8 @@
     if (fm) theme2.findMatchBackground = fm;
     const fmh = normalizeColor(css2("terminal-findMatchHighlightBackground") ?? css2("editor-findMatchHighlightBackground"), background);
     if (fmh) theme2.findMatchHighlightBackground = fmh;
-    for (const [key2, token] of ANSI) {
-      theme2[key2] = normalizeColor(css2(`terminal-${token}`), background) ?? FALLBACK[key2];
+    for (const [key3, token] of ANSI) {
+      theme2[key3] = normalizeColor(css2(`terminal-${token}`), background) ?? FALLBACK[key3];
     }
     for (const [k, v] of Object.entries(overrides)) {
       const c = normalizeColor(v, background);
@@ -5529,7 +5734,11 @@
       this.thumb = document.createElement("div");
       this.thumb.className = "gty-thumb";
       this.scrollbar.append(this.thumb);
-      container2.append(this.canvas, this.textarea, this.scrollbar);
+      this.tooltip = document.createElement("div");
+      this.tooltip.className = "gty-tooltip";
+      this.tooltip.setAttribute("role", "tooltip");
+      this.tooltip.hidden = true;
+      container2.append(this.canvas, this.textarea, this.scrollbar, this.tooltip);
       this.palette = this.makePalette(theme2);
       this.renderer = new Renderer(this.canvas, opts, this.palette);
       this.keys = new KeyEncoder(vt2);
@@ -5595,6 +5804,21 @@
     disposed = false;
     wheelRemainder = 0;
     selectionText = "";
+    /** OSC 1337 annotations: this mirror's own tracked references (§5.6). */
+    annotations = new AnnotationSet();
+    /**
+     * Annotations that came while the snapshot's history was still being
+     * restored. Their rows are measured from `anchor`, a reference to the
+     * bottom row of the screen when they came, which follows the text as it
+     * scrolls, so the position is right whenever the history is complete.
+     */
+    pendingAnnotations = [];
+    /** Annotation runs in view, as drawn last: the hover tooltip looks here. */
+    annotationMarks = [];
+    tooltip;
+    /** The cell the pointer is over, for the tooltip. */
+    tipCell;
+    tipKey = "";
     // ---- engine ---------------------------------------------------------------
     terminalOptions() {
       const t = this.theme;
@@ -5644,6 +5868,7 @@
           if (r.step(8)) {
             r.dispose();
             this.restore = void 0;
+            this.placePendingAnnotations();
             this.schedule(false);
             return;
           }
@@ -5651,6 +5876,7 @@
           this.hooks.log("warn", `snapshot history: ${String(e)}`);
           r.dispose();
           this.restore = void 0;
+          this.placePendingAnnotations();
           return;
         }
         setTimeout(step, 0);
@@ -5658,6 +5884,11 @@
       setTimeout(step, 0);
     }
     detach() {
+      this.annotations.clear();
+      for (const p of this.pendingAnnotations) p.anchor.dispose();
+      this.pendingAnnotations = [];
+      this.annotationMarks = [];
+      this.hideTooltip();
       this.restore?.dispose();
       this.restore = void 0;
       this.gesture?.dispose();
@@ -5775,7 +6006,7 @@
       const cols = Math.max(2, Math.floor(w / m.cssCellWidth));
       const rows = Math.max(1, Math.floor(h / m.cssCellHeight));
       if (!w || !h) return;
-      this.hooks.requestResize(cols, rows, m.cellW, m.cellH);
+      this.hooks.requestResize(cols, rows, m.cellW, m.cellH, m.dpr);
       this.schedule(true);
     }
     syncMouseGeometry() {
@@ -5801,13 +6032,14 @@
         const dirty = rs.dirty;
         const full = this.forceFull || dirty === "full";
         this.forceFull = false;
-        const colors = rs.colors();
-        this.palette = { ...this.palette, foreground: colors.foreground, background: colors.background, cursor: colors.cursor ?? this.palette.cursor, palette: colors.palette };
+        const colors2 = rs.colors();
+        this.palette = { ...this.palette, foreground: colors2.foreground, background: colors2.background, cursor: colors2.cursor ?? this.palette.cursor, palette: colors2.palette };
         this.renderer.setPaletteQuiet(this.palette);
-        const fresh = dirty === "clean" && !full ? [] : rs.readRows(colors.palette, !full);
+        const fresh = dirty === "clean" && !full ? [] : rs.readRows(colors2.palette, !full);
         for (const r of fresh) this.lastRows[r.y] = r;
         this.lastRows.length = this.rows;
         const cursor = rs.cursor();
+        this.annotationMarks = this.computeAnnotationMarks();
         const state2 = {
           focused: this.focused,
           cursorOn: this.cursorOn,
@@ -5815,9 +6047,11 @@
           preedit: this.preedit,
           highlights: this.find.highlights(),
           hover: this.hover ? { y: this.hover.y, start: this.hover.start, end: this.hover.end } : void 0,
-          images: this.images()
+          images: this.images(),
+          annotations: this.annotationMarks
         };
         this.renderer.draw(fresh, full, rs.cols, rs.rows, cursor, state2);
+        this.updateTooltip();
         if (!this.held) rs.clean();
         this.placeTextarea(cursor.x, cursor.y);
         this.updateScrollbar();
@@ -5844,16 +6078,16 @@
       const used = /* @__PURE__ */ new Set();
       const out = [];
       for (const p of placements) {
-        const key2 = `${p.imageId}:${p.generation}`;
-        used.add(key2);
-        let source = this.imageCache.get(key2);
+        const key3 = `${p.imageId}:${p.generation}`;
+        used.add(key3);
+        let source = this.imageCache.get(key3);
         if (!source) {
           const px = t.isDisposed ? void 0 : this.kitty.pixels(t, p.imageId);
           if (!px) continue;
           const c = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(px.width, px.height) : Object.assign(document.createElement("canvas"), { width: px.width, height: px.height });
           c.getContext("2d").putImageData(new ImageData(px.rgba, px.width, px.height), 0, 0);
           source = c;
-          this.imageCache.set(key2, c);
+          this.imageCache.set(key3, c);
         }
         out.push({ layer: p.layer, z: p.z, source, sx: p.sx, sy: p.sy, sw: p.sw, sh: p.sh, dx: p.col * m.cellW + p.offsetX, dy: p.row * m.cellH + p.offsetY, dw: p.width, dh: p.height });
       }
@@ -5955,6 +6189,95 @@
     }
     get hasBracketedPaste() {
       return !!this.term?.getMode(Modes.BRACKETED_PASTE);
+    }
+    // ---- annotations (OSC 1337 AddAnnotation, §5.6) --------------------------------
+    /**
+     * Adds and removes annotations as the host says. The host sends this in
+     * stream order, so `fromBottom` means the same row here as there. Items are
+     * checked again: nothing here trusts a count or a length.
+     */
+    annotate(msg) {
+      const t = this.term;
+      if (!t || !trackedRefsSupported(this.vt)) return;
+      if (msg.remove?.length) {
+        this.annotations.remove(msg.remove);
+        for (const p of this.pendingAnnotations) p.items = p.items.filter((i) => !msg.remove.includes(i.id));
+      }
+      const items = (msg.add ?? []).slice(0, MAX_ANNOTATIONS).filter((i) => Number.isInteger(i.id) && Number.isInteger(i.fromBottom) && i.fromBottom >= 0 && Number.isInteger(i.col) && i.col >= 0 && typeof i.text === "string");
+      if (items.length) {
+        const anchor = TrackedRef.track(t, "active", { x: 0, y: t.rows - 1 });
+        if (anchor) {
+          if (this.restore) {
+            this.pendingAnnotations.push({ anchor, items });
+            let held = this.pendingAnnotations.reduce((n, p) => n + p.items.length, 0);
+            while (held > MAX_ANNOTATIONS && this.pendingAnnotations.length > 1) {
+              const old = this.pendingAnnotations.shift();
+              old.anchor.dispose();
+              held -= old.items.length;
+            }
+          } else {
+            this.placeAnnotations(anchor, items);
+          }
+        }
+      }
+      this.schedule(true);
+    }
+    /** Makes the references for a batch, once the rows it names exist, and frees the anchor. */
+    placeAnnotations(anchor, items) {
+      if (this.term) placeFromBottom(this.term, anchor, items, this.annotations, this.cols);
+      else anchor.dispose();
+    }
+    placePendingAnnotations() {
+      const batches = this.pendingAnnotations;
+      this.pendingAnnotations = [];
+      for (const b of batches) this.placeAnnotations(b.anchor, b.items);
+      if (batches.length) this.schedule(true);
+    }
+    /**
+     * The annotated runs in view, cut back to the cells that have something in
+     * them. None while the alternate screen shows: tracked references mean
+     * nothing there.
+     */
+    computeAnnotationMarks() {
+      const t = this.term;
+      if (!t || !this.annotations.size || t.altScreen) return [];
+      this.annotations.prune();
+      const sb = t.scrollbar;
+      const segs = segmentsInView(this.annotations.placed(), this.cols, this.rows, sb.offset);
+      return trimToInk(segs, (y, x) => {
+        const c = this.lastRows[y]?.cells[x];
+        if (!c || !c.text || c.text === " " || c.wide === 2 /* SpacerTail */ || c.wide === 3 /* SpacerHead */) return 0;
+        return c.wide === 1 /* Wide */ ? 2 : 1;
+      });
+    }
+    /** The note under the pointer, if any (the newest annotation wins where runs overlap). */
+    updateTooltip() {
+      const cell = this.tipCell;
+      const seg = cell && [...this.annotationMarks].reverse().find((s) => s.y === cell.row && cell.col >= s.start && cell.col <= s.end);
+      if (!seg) {
+        this.hideTooltip();
+        return;
+      }
+      const key3 = `${seg.id}:${seg.y}:${seg.start}`;
+      if (key3 === this.tipKey && !this.tooltip.hidden) return;
+      this.tipKey = key3;
+      const tip = this.tooltip;
+      tip.textContent = seg.text;
+      tip.hidden = false;
+      const m = this.renderer.cellMetrics;
+      const pad = this.opts.padding;
+      tip.style.left = `${Math.max(0, pad + seg.start * m.cssCellWidth)}px`;
+      const below = pad + (seg.y + 1) * m.cssCellHeight;
+      const room = this.root.clientHeight - below;
+      tip.style.top = `${room >= tip.offsetHeight + 4 ? below + 2 : Math.max(0, pad + seg.y * m.cssCellHeight - tip.offsetHeight - 2)}px`;
+    }
+    hideTooltip() {
+      this.tipKey = "";
+      if (!this.tooltip.hidden) this.tooltip.hidden = true;
+    }
+    /** The text of the annotation under a viewport cell, for tests and for the accessibility region. */
+    annotationAt(col, row) {
+      return [...this.annotationMarks].reverse().find((s) => s.y === row && col >= s.start && col <= s.end)?.text;
     }
     // ---- scrolling ----------------------------------------------------------------
     scrollLines(n) {
@@ -6076,6 +6399,8 @@
       window.addEventListener("mouseup", (e) => this.onMouseUp(e), { signal });
       c.addEventListener("wheel", (e) => this.onWheel(e), { signal, passive: false });
       c.addEventListener("mouseleave", () => {
+        this.tipCell = void 0;
+        this.hideTooltip();
         if (this.hover) {
           this.hover = void 0;
           this.schedule(false);
@@ -6155,6 +6480,7 @@
       const p = this.pointer(e);
       this.lastPointer = { x: p.px, y: p.py };
       if (this.reportsMouse(e) && (this.buttons || e.target === this.canvas)) {
+        this.tipCell = void 0;
         this.mouse.sync(t);
         this.mouse.setAnyButtonPressed(this.buttons !== 0);
         const btn = this.buttons & 1 ? 1 : this.buttons & 4 ? 3 : this.buttons & 2 ? 2 : 0;
@@ -6247,6 +6573,10 @@
     updateHover(col, row) {
       const t = this.term;
       if (!t) return;
+      if (this.tipCell?.col !== col || this.tipCell.row !== row) {
+        this.tipCell = { col, row };
+        this.updateTooltip();
+      }
       const next = this.linkAt(col, row);
       const same = next?.y === this.hover?.y && next?.start === this.hover?.start && next?.text === this.hover?.text;
       if (same) return;
@@ -6376,6 +6706,7 @@
       drawBoldTextInBrightColors: cfg.drawBoldTextInBrightColors,
       minimumContrastRatio: cfg.minimumContrastRatio,
       customGlyphs: cfg.customGlyphs,
+      highlightCursorLine: cfg.highlightCursorLine,
       scrollback: cfg.scrollback,
       wordSeparators: cfg.wordSeparators,
       macOptionIsMeta: cfg.macOptionIsMeta,
@@ -6608,7 +6939,7 @@
     document.body.style.backgroundColor = theme.background;
     term = new GtyTerminal(vt, container, findEl, termOptions(cfg), theme, {
       input: (data, binary) => post({ type: "input", data, binary }),
-      requestResize: (cols, rows, cellWidth, cellHeight) => post({ type: "resize", cols, rows, cellWidth, cellHeight }),
+      requestResize: (cols, rows, cellWidth, cellHeight, dpr) => post({ type: "resize", cols, rows, cellWidth, cellHeight, dpr }),
       bell,
       selectionChanged: (text) => {
         if (config?.copyOnSelection && text) post({ type: "copy", text });
@@ -6661,6 +6992,9 @@
         break;
       case "scrollToCommand":
         term?.scrollToPrompt(msg.direction === "previous" ? -1 : 1);
+        break;
+      case "annotations":
+        term?.annotate(msg);
         break;
       case "exit":
         exited = true;
@@ -6728,10 +7062,10 @@
     for (const field2 of metadata.split(":")) {
       const eq = field2.indexOf("=");
       if (eq < 0) continue;
-      const key2 = field2.slice(0, eq).trim();
+      const key3 = field2.slice(0, eq).trim();
       const value = field2.slice(eq + 1).trim();
-      if (!VALUE.test(value) || out.has(key2)) continue;
-      out.set(key2, value);
+      if (!VALUE.test(value) || out.has(key3)) continue;
+      out.set(key3, value);
     }
     return out;
   }
@@ -6773,12 +7107,12 @@
           return;
         }
       }
-      const key2 = id ?? "";
-      let n = this.pending.get(key2);
+      const key3 = id ?? "";
+      let n = this.pending.get(key3);
       if (!n) {
         if (this.pending.size >= MAX_PENDING) this.pending.delete(this.pending.keys().next().value);
         n = { title: "", body: "", buttons: "", urgency: "normal", occasion: "always", focus: true, report: false, closeReport: false };
-        this.pending.set(key2, n);
+        this.pending.set(key3, n);
       }
       const u = meta.get("u");
       if (u !== void 0) n.urgency = u === "0" ? "low" : u === "2" ? "critical" : "normal";
@@ -6803,7 +7137,7 @@
       const field2 = kind;
       n[field2] = (n[field2] + payload).slice(0, MAX_TEXT);
       if (meta.get("d") === "0") return;
-      this.pending.delete(key2);
+      this.pending.delete(key3);
       this.display(id, n);
     }
     display(id, n) {
@@ -6822,13 +7156,13 @@
       }
       const entry = id ? this.open.get(id) : void 0;
       void shown.then((outcome) => {
-        const live = id && entry && this.open.get(id) === entry ? entry : void 0;
-        if (live) this.open.delete(id);
+        const live2 = id && entry && this.open.get(id) === entry ? entry : void 0;
+        if (live2) this.open.delete(id);
         if (outcome.kind !== "closed" && n.focus) this.host.focus();
-        if (!id || !live) return;
+        if (!id || !live2) return;
         if (outcome.kind === "button") this.host.reply(`\x1B]99;i=${id};${outcome.index}\x1B\\`);
         else if (outcome.kind === "activated" && n.report) this.host.reply(`\x1B]99;i=${id};\x1B\\`);
-        if (live.closeReport) this.host.reply(`\x1B]99;i=${id}:p=close;\x1B\\`);
+        if (live2.closeReport) this.host.reply(`\x1B]99;i=${id}:p=close;\x1B\\`);
       });
     }
   };
@@ -6850,6 +7184,14 @@
     }
     return data.length >= 64 ? "other" : "incomplete";
   }
+  function decodeName(b64text) {
+    if (!b64text) return void 0;
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(decodeBase64(b64text));
+    } catch {
+      return void 0;
+    }
+  }
   function parseItermArgs(s) {
     const kv = /* @__PURE__ */ new Map();
     for (const part of s.split(";")) {
@@ -6860,7 +7202,8 @@
       inline: kv.get("inline") === "1",
       width: kv.get("width") ?? "auto",
       height: kv.get("height") ?? "auto",
-      preserveAspectRatio: kv.get("preserveAspectRatio") !== "0"
+      preserveAspectRatio: kv.get("preserveAspectRatio") !== "0",
+      name: decodeName(kv.get("name"))
     };
   }
   function dimension(spec, cell, total) {
@@ -6922,17 +7265,289 @@
     return out;
   }
 
-  // src/engine/hostEngine.ts
-  var OSC_START = 1 << 5;
-  var DCS_START = 1 << 3;
-  var CAN = 24;
-  var SUB = 26;
-  var MAX_IMAGE_SEQUENCE = 24 * 1024 * 1024;
-  var SIXEL_DISPLAY_MODE = mode(80);
+  // src/engine/iterm.ts
   var ESC = 27;
   var BEL = 7;
   var BACKSLASH = 92;
+  var CAN = 24;
+  var SUB = 26;
+  function oscTerminator(data, from = 0) {
+    for (let i = from; i < data.length; i++) {
+      const b = data[i];
+      if (b === BEL) return { contentEnd: i, end: i + 1, terminator: "bel" };
+      if (b === CAN || b === SUB) return "aborted";
+      if (b === ESC) {
+        if (i + 1 >= data.length) return "incomplete";
+        return data[i + 1] === BACKSLASH ? { contentEnd: i, end: i + 2, terminator: "st" } : "aborted";
+      }
+    }
+    return "incomplete";
+  }
+  function terminatorBytes(t) {
+    return t === "bel" ? "\x07" : "\x1B\\";
+  }
+  var PREFIX = "1337;";
+  var NO_SEMICOLON = "1337SetProfile=";
+  var REPLY_KEYS = ["ReportCellSize", "Capabilities", "ReportVariable"];
+  var IGNORED_KEYS = ["UnicodeVersion", "ShellIntegrationVersion"];
+  var ITERM_CONTROL_KEYS = [
+    "CursorShape",
+    "SetColors",
+    "HighlightCursorLine",
+    "ClearScrollback",
+    "SetProfile",
+    "RemoteHost",
+    "SetUserVar",
+    "SetMark",
+    "CopyToClipboard",
+    "EndCopy",
+    "Notification",
+    "RequestAttention",
+    "OpenURL",
+    "AddAnnotation",
+    "AddHiddenAnnotation",
+    "Gty.Ctl"
+  ];
+  var KNOWN_KEYS = [...REPLY_KEYS, ...IGNORED_KEYS, ...ITERM_CONTROL_KEYS];
+  var LONGEST_KEY = Math.max(...KNOWN_KEYS.map((k) => k.length));
+  var MAX_ITERM_COMMAND = 1024 * 1024;
+  var MAX_VARIABLE_NAME = 256;
+  var utf8 = new TextDecoder();
+  function classifyIterm(data) {
+    const starts = (s) => {
+      for (let i = 0; i < Math.min(data.length, s.length); i++) if (data[i] !== s.charCodeAt(i)) return false;
+      return true;
+    };
+    if (!starts("1337")) return "other";
+    if (data.length < PREFIX.length) return "incomplete";
+    let p = PREFIX.length;
+    if (data[4] !== 59) {
+      if (!starts(NO_SEMICOLON)) return "other";
+      if (data.length < NO_SEMICOLON.length) return "incomplete";
+      p = 4;
+    }
+    let key3 = "";
+    let keyDone = false;
+    for (let i = p; i < data.length && i <= p + LONGEST_KEY; i++) {
+      const b = data[i];
+      if (b === 61 || b === BEL || b === ESC || b === CAN || b === SUB) {
+        keyDone = true;
+        break;
+      }
+      key3 += String.fromCharCode(b);
+    }
+    if (!keyDone) {
+      if (key3.length > LONGEST_KEY) return "other";
+      return KNOWN_KEYS.some((k) => k.startsWith(key3)) ? "incomplete" : "other";
+    }
+    if (!KNOWN_KEYS.includes(key3)) return "other";
+    const t = oscTerminator(data, p + key3.length);
+    if (t === "aborted") return "other";
+    if (t === "incomplete") return data.length > MAX_ITERM_COMMAND ? "other" : "incomplete";
+    if (t.end > MAX_ITERM_COMMAND) return "other";
+    const hasValue = data[p + key3.length] === 61;
+    const value = hasValue ? utf8.decode(data.subarray(p + key3.length + 1, t.contentEnd)) : void 0;
+    const done = (command) => ({ command, terminator: t.terminator, length: t.end });
+    switch (key3) {
+      case "ReportCellSize":
+        return done({ kind: "reportCellSize" });
+      case "Capabilities":
+        return done({ kind: "capabilities" });
+      case "ReportVariable":
+        return done({ kind: "reportVariable", name: value ? utf8.decode(decodeBase64(value)) : "" });
+      case "UnicodeVersion":
+      case "ShellIntegrationVersion":
+        return done({ kind: "ignored", key: key3, value });
+      default:
+        return done({ kind: "control", key: key3, value });
+    }
+  }
+  function cellSizeReply(m) {
+    const dpr = Number.isFinite(m.dpr) && m.dpr > 0 ? m.dpr : 1;
+    const scale = Number.isInteger(dpr * 10) ? dpr.toFixed(1) : String(Math.round(dpr * 100) / 100);
+    return `1337;ReportCellSize=${(m.cellHeight / dpr).toFixed(2)};${(m.cellWidth / dpr).toFixed(2)};${scale}`;
+  }
+  function featureString(f) {
+    return ["T3", f.clipboard ? "Cw" : "", "Lr", "M", "Sc7", "U", "B", "F", "Gs", "Go", "Sy", "H", f.notifications ? "No" : "", f.images ? "Sx" : "", f.progress ? "P" : ""].join("");
+  }
+  function featureFlags(setting) {
+    return {
+      clipboard: setting("osc52", "write") !== "off",
+      notifications: setting("notifications", "unfocused") !== "off",
+      images: setting("images", true) !== false,
+      progress: setting("progress", true) !== false
+    };
+  }
+  function capabilitiesReply(f) {
+    return `1337;Capabilities=${featureString(f)}`;
+  }
+  function variableName(name2) {
+    return name2.startsWith("session.") ? name2.slice("session.".length) : name2;
+  }
+  function variableReply(value) {
+    return `1337;ReportVariable=${encodeBase64(new TextEncoder().encode(value))}`;
+  }
+  function validVariableName(name2) {
+    return name2.length > 0 && name2.length <= MAX_VARIABLE_NAME && !/[\u0000-\u001f\u007f]/.test(name2);
+  }
+  var MAX_USER_VARS = 64;
+  var MAX_USER_VAR_BYTES = 4096;
+  var MAX_USER_VAR_NAME = 128;
+  function parseRemoteHost(value) {
+    if (value === void 0 || value === "") return "clear";
+    const at = value.lastIndexOf("@");
+    const user = at < 0 ? "" : value.slice(0, at);
+    const host2 = at < 0 ? value : value.slice(at + 1);
+    if (!/^[A-Za-z0-9._:%[\]-]{1,255}$/.test(host2)) return void 0;
+    if (user.length > 128 || /[\u0000- \u007f-\u009f/\\]/.test(user)) return void 0;
+    return { user, host: host2 };
+  }
+  function isLocalHost(host2, localHostname) {
+    const h = host2.toLowerCase();
+    if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]") return true;
+    if (!localHostname) return false;
+    const l = localHostname.toLowerCase();
+    const short = (s) => s.includes(":") ? s : s.split(".")[0];
+    return h === l || short(h) === short(l);
+  }
+  function parseUserVar(value) {
+    if (!value) return { kind: "invalid" };
+    const eq = value.indexOf("=");
+    if (eq < 1) return { kind: "invalid" };
+    const name2 = value.slice(0, eq);
+    if (name2.length > MAX_USER_VAR_NAME || /[\u0000-\u001f\u007f]/.test(name2)) return { kind: "invalid" };
+    const b642 = value.slice(eq + 1);
+    if (b642.length > Math.ceil(MAX_USER_VAR_BYTES * 4 / 3) + 8) return { kind: "tooLarge", name: name2, bytes: Math.floor(b642.length * 3 / 4) };
+    const bytes = decodeBase64(b642);
+    if (bytes.length > MAX_USER_VAR_BYTES) return { kind: "tooLarge", name: name2, bytes: bytes.length };
+    return { kind: "set", name: name2, value: utf8.decode(bytes) };
+  }
+  var strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+  function notificationText(v) {
+    if (v && v.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(v)) {
+      try {
+        const t = strictUtf8.decode(decodeBase64(v));
+        if (!/[\u0000-\u0008\u000b-\u001f\u007f]/.test(t)) return t;
+      } catch {
+      }
+    }
+    return v;
+  }
+  function parseNotification(value) {
+    if (!value) return void 0;
+    const out = { title: "", subtitle: "", message: "" };
+    const re = /(?:^|;)(title|subtitle|message|image)=/g;
+    const marks = [];
+    for (let m = re.exec(value); m; m = re.exec(value)) marks.push({ key: m[1], start: m.index, end: m.index + m[0].length });
+    if (!marks.length) {
+      out.message = notificationText(value);
+    } else {
+      marks.forEach((m, i) => {
+        const text = value.slice(m.end, i + 1 < marks.length ? marks[i + 1].start : value.length);
+        if (m.key !== "image") out[m.key] = notificationText(text);
+      });
+    }
+    return out.title || out.subtitle || out.message ? out : void 0;
+  }
+  function parseAttention(value) {
+    switch ((value ?? "").toLowerCase()) {
+      case "yes":
+      case "true":
+        return "yes";
+      case "once":
+        return "once";
+      case "fireworks":
+        return "fireworks";
+      case "no":
+      case "false":
+        return "no";
+      default:
+        return void 0;
+    }
+  }
+  var NUMBER = /^\d{1,9}$/;
+  function parseAnnotation(value) {
+    if (!value) return void 0;
+    const parts = value.split("|");
+    let message = value;
+    let length;
+    let x;
+    let y;
+    if (parts.length >= 4 && parts.slice(-3).every((p) => NUMBER.test(p))) {
+      message = parts.slice(0, -3).join("|");
+      length = Number(parts[parts.length - 3]);
+      x = Number(parts[parts.length - 2]);
+      y = Number(parts[parts.length - 1]);
+      if (x < 1 || y < 1) return void 0;
+    } else if (parts.length >= 2 && NUMBER.test(parts[0])) {
+      length = Number(parts[0]);
+      message = parts.slice(1).join("|");
+    }
+    const text = cleanAnnotationText(message);
+    if (!text) return void 0;
+    return { text, length: length === void 0 ? void 0 : Math.min(MAX_ANNOTATION_CELLS, Math.max(1, length)), x, y };
+  }
+
+  // src/engine/osc50.ts
+  var PREFIX2 = "50;";
+  var MAX_OSC50 = 4096;
+  var KONSOLE_KEYS = ["CursorShape", "BlinkingCursorEnabled", "CustomCursorColor", "UseCustomCursorColor", "AnimatingCursorEnabled"];
+  var utf82 = new TextDecoder();
+  function parseOsc50(body) {
+    if (body === "?") return { kind: "query" };
+    if (body.startsWith("#")) {
+      const rest = body.slice(1);
+      if (rest === "" || rest === "0") return { kind: "default" };
+      const step = /^([+-])(\d{0,3})$/.exec(rest);
+      if (step) return { kind: "step", delta: (step[1] === "-" ? -1 : 1) * (step[2] ? Number(step[2]) : 1) };
+      if (/^\d{1,3}$/.test(rest)) return { kind: "entry", index: Number(rest) };
+      return { kind: "invalid" };
+    }
+    const parts = body.split(";");
+    const first = parts[0].slice(0, Math.max(0, parts[0].indexOf("=")));
+    if (KONSOLE_KEYS.includes(first)) {
+      const settings = [];
+      for (const p of parts) {
+        const eq = p.indexOf("=");
+        const key3 = eq > 0 ? p.slice(0, eq) : "";
+        if (KONSOLE_KEYS.includes(key3)) settings.push({ key: key3, value: p.slice(eq + 1) });
+      }
+      return { kind: "konsole", settings };
+    }
+    const name2 = body.replace(/^xft:/i, "");
+    const sized = /^(.*):size=(\d+(?:\.\d+)?)$/.exec(name2);
+    if (sized) return { kind: "font", family: sized[1], size: Number(sized[2]) };
+    return { kind: "font", family: name2 };
+  }
+  function classifyOsc50(data) {
+    const n = Math.min(data.length, PREFIX2.length);
+    for (let i = 0; i < n; i++) if (data[i] !== PREFIX2.charCodeAt(i)) return "other";
+    if (data.length < PREFIX2.length) return "incomplete";
+    const t = oscTerminator(data, PREFIX2.length);
+    if (t === "aborted") return "other";
+    if (t === "incomplete") return data.length > MAX_OSC50 ? "other" : "incomplete";
+    if (t.end > MAX_OSC50) return "other";
+    return { command: parseOsc50(utf82.decode(data.subarray(PREFIX2.length, t.contentEnd))), terminator: t.terminator, length: t.end };
+  }
+  function fontReply(font2) {
+    const family = font2.family.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+    return `50;${family}:size=${font2.size}`;
+  }
+
+  // src/engine/hostEngine.ts
+  var OSC_START = 1 << 5;
+  var MAX_COPY_BYTES = 1024 * 1024;
+  var DCS_START = 1 << 3;
+  var CAN2 = 24;
+  var SUB2 = 26;
+  var MAX_IMAGE_SEQUENCE = 24 * 1024 * 1024;
+  var SIXEL_DISPLAY_MODE = mode(80);
+  var ESC2 = 27;
+  var BEL2 = 7;
+  var BACKSLASH2 = 92;
+  var MAX_CONTROL_WAIT_MS = 15e3;
   var MAX_HELD_OSC = 1024 * 1024;
+  var MAX_FILE_BYTES = 16 * 1024 * 1024;
   var IMAGE_STORAGE_BYTES = 320 * 1024 * 1024;
   var BYTES_PER_LINE2 = 512;
   var HostEngine = class {
@@ -6972,8 +7587,10 @@
     imagesOn = true;
     /** The next pending bytes are an OSC body that has not been classified yet. */
     atOsc = false;
+    /** CopyToClipboard…EndCopy (iTerm2 1337): the output bytes since CopyToClipboard. Undefined when not collecting. */
+    copy;
     prefetched = null;
-    metrics = { cellWidth: 9, cellHeight: 18 };
+    metrics = { cellWidth: 9, cellHeight: 18, dpr: 1 };
     clipboardPolicy;
     disposed = false;
     compressTimer;
@@ -7094,13 +7711,27 @@
           }
           if (this.atOsc) {
             const data2 = this.joined();
-            const image = this.imageBridgeOn ? classifyImageOsc(data2) : "other";
+            const image = this.imageBridgeOn || this.downloadsOn ? classifyImageOsc(data2) : "other";
             const sizing = classifyTextSizing(data2);
             const decision = image === "image" || sizing === "textSizing" ? "collect" : classifyOsc(data2);
             const conEmu = classifyConEmu(data2);
             const kitty = classifyKittyNotification(data2);
-            if ((decision === "incomplete" || image === "incomplete" || sizing === "incomplete" || conEmu === "incomplete" || kitty === "incomplete") && this.pendingBytes < MAX_HELD_OSC) return;
+            const iterm = image === "image" ? "other" : classifyIterm(data2);
+            const osc50 = classifyOsc50(data2);
+            const waiting2 = [decision, image, sizing, conEmu, kitty, iterm, osc50].includes("incomplete");
+            if (waiting2 && this.pendingBytes < MAX_HELD_OSC) return;
             this.atOsc = false;
+            if (typeof iterm === "object") {
+              this.consumeOsc(iterm.length);
+              this.onIterm(iterm);
+              if (this.state !== "processing") return;
+              continue;
+            }
+            if (typeof osc50 === "object") {
+              this.consumeOsc(osc50.length);
+              this.onOsc50(osc50);
+              continue;
+            }
             if (typeof conEmu === "object") this.onConEmu(conEmu);
             if (typeof kitty === "object") this.notifications.handle(kitty.body, kitty.terminator);
             if (decision === "collect") {
@@ -7127,7 +7758,9 @@
           }
           const data = this.joined();
           const stop = this.term.writeUntil(data, OSC_START | DCS_START);
-          this.host.forward(this.take(stop ? stop.consumed : data.length), true);
+          const n = stop ? stop.consumed : data.length;
+          if (this.copy) this.collectCopy(data.subarray(0, stop ? Math.max(0, n - 2) : n));
+          this.host.forward(this.take(n), true);
           if (stop) {
             if (stop.kind === "osc") this.atOsc = true;
             else if (stop.kind === "dcs") this.atDcs = true;
@@ -7141,6 +7774,145 @@
       }
       this.flushInjected();
     }
+    // ---- OSC 1337 and OSC 50 (PLAN-osc1337-osc50-control §5.1, §5.7) -----------
+    /**
+     * Consumes a complete OSC whose introducer both engines have just seen:
+     * CAN cancels it in both (as for images), and its bytes are acknowledged
+     * without being forwarded.
+     */
+    consumeOsc(length) {
+      const cancel = Uint8Array.of(CAN2);
+      this.term.write(cancel);
+      this.host.forward(cancel, false);
+      this.take(length);
+      this.host.dropped?.(length);
+    }
+    /** Writes a reply to the PTY now, so it comes before any later reply, ending as the request did. */
+    reply(body, terminator) {
+      this.host.writePty(new TextEncoder().encode(`\x1B]${body}${terminatorBytes(terminator)}`));
+    }
+    onIterm(c) {
+      const cmd = c.command;
+      switch (cmd.kind) {
+        case "reportCellSize":
+          this.reply(cellSizeReply({ cellWidth: this.metrics.cellWidth, cellHeight: this.metrics.cellHeight, dpr: this.metrics.dpr ?? 1 }), c.terminator);
+          break;
+        case "capabilities": {
+          const f = this.host.features?.();
+          this.reply(
+            capabilitiesReply({ clipboard: this.clipboardPolicy !== "off", images: this.imageBridgeOn, notifications: f?.notifications ?? false, progress: f?.progress ?? false }),
+            c.terminator
+          );
+          break;
+        }
+        case "reportVariable":
+          this.reply(variableReply(this.variable(cmd.name)), c.terminator);
+          break;
+        case "ignored":
+          break;
+        case "control":
+          if (cmd.key === "CopyToClipboard") this.startCopy(cmd.value);
+          else if (cmd.key === "EndCopy") this.endCopy();
+          else {
+            const wait = this.control({ kind: "osc1337", key: cmd.key, value: cmd.value, terminator: c.terminator });
+            if (wait && cmd.key === "Gty.Ctl") this.awaitControl(wait);
+          }
+          break;
+      }
+    }
+    // ---- CopyToClipboard ... EndCopy (§5.4) ---------------------------------------
+    /** `CopyToClipboard=` with no name starts collecting; a name (`rule`, `find`, …) is not ours: ignored. */
+    startCopy(name2) {
+      this.copy = void 0;
+      if (name2) return;
+      this.copy = { chunks: [], size: 0 };
+    }
+    collectCopy(bytes) {
+      const c = this.copy;
+      if (!c || !bytes.length) return;
+      c.size += bytes.length;
+      if (c.size > MAX_COPY_BYTES) {
+        this.copy = void 0;
+        this.host.log?.(`CopyToClipboard: more than ${MAX_COPY_BYTES} bytes before EndCopy; nothing copied`);
+        return;
+      }
+      c.chunks.push(bytes.slice());
+    }
+    /** Writes the collected text under the OSC 52 policy. */
+    endCopy() {
+      const c = this.copy;
+      this.copy = void 0;
+      if (!c || this.clipboardPolicy === "off") return;
+      const all = new Uint8Array(c.size);
+      let off = 0;
+      for (const ch of c.chunks) {
+        all.set(ch, off);
+        off += ch.length;
+      }
+      const text = printedText(utf83.decode(all));
+      if (text) this.host.clipboardWrite?.(text);
+    }
+    variable(raw) {
+      if (!validVariableName(raw)) return "";
+      const name2 = variableName(raw);
+      if (name2 === "columns") return String(this.term.cols);
+      if (name2 === "rows") return String(this.term.rows);
+      try {
+        return this.host.variable?.(name2) ?? "";
+      } catch (e) {
+        this.host.error?.(e);
+        return "";
+      }
+    }
+    onOsc50(c) {
+      const cmd = c.command;
+      if (cmd.kind === "query") {
+        const font2 = this.host.font?.();
+        if (font2) this.reply(fontReply(font2), c.terminator);
+        return;
+      }
+      this.control({ kind: "osc50", command: cmd, terminator: c.terminator });
+    }
+    /** Hands a command to the session. Returns what it is still doing, if it is a Promise (errors are reported, never thrown). */
+    control(cmd) {
+      try {
+        const r = this.host.control?.(cmd);
+        if (r) return r.catch((e) => this.host.error?.(e));
+      } catch (e) {
+        this.host.error?.(e);
+      }
+      return void 0;
+    }
+    /**
+     * Holds the stream until the session has answered a `Gty.Ctl` request that
+     * waits, so the reply is written before anything that follows it (DA1, which
+     * the CLI uses to tell a terminal that does not answer). Bounded by
+     * MAX_CONTROL_WAIT_MS, so a request that never finishes cannot freeze the tab.
+     */
+    awaitControl(wait) {
+      this.state = "awaitingControl";
+      let done = false;
+      const finish2 = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (this.disposed) return;
+        this.state = "idle";
+        this.process();
+      };
+      const timer = setTimeout(() => {
+        this.host.log?.(`Gty.Ctl: no answer after ${MAX_CONTROL_WAIT_MS} ms; carrying on`);
+        finish2();
+      }, MAX_CONTROL_WAIT_MS);
+      wait.then(finish2, finish2);
+    }
+    /** Writes a reply to an OSC 1337 request (`1337;<key>=…`), ending as the request did. For the session's own answers. */
+    replyOsc(body, terminator) {
+      this.reply(body, terminator);
+    }
+    get downloadsOn() {
+      return !!this.host.download && !!this.host.downloads?.();
+    }
     get imageBridgeOn() {
       return this.imagesOn && !!this.host.decodeImage && this.vt.features.kittyGraphics;
     }
@@ -7152,7 +7924,7 @@
      * so a large image cannot stall flow control.
      */
     startCollecting(kind) {
-      const cancel = Uint8Array.of(CAN);
+      const cancel = Uint8Array.of(CAN2);
       this.term.write(cancel);
       this.host.forward(cancel, false);
       this.collecting = { kind, chunks: [], size: 0, tooBig: false };
@@ -7171,7 +7943,7 @@
           content = i;
           break;
         }
-        if (b === CAN || b === SUB) {
+        if (b === CAN2 || b === SUB2) {
           end = i + 1;
           content = i;
           ok = false;
@@ -7255,7 +8027,22 @@
     }
     itermImage(argText, base64) {
       const args = parseItermArgs(argText);
-      if (!args.inline) return;
+      if (!args.inline) {
+        if (!this.downloadsOn) return;
+        if (base64.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4) {
+          this.host.log?.(`file download over ${MAX_FILE_BYTES >> 20} MB refused`);
+          return;
+        }
+        const data2 = decodeBase64(base64);
+        if (!data2.length) return;
+        if (data2.length > MAX_FILE_BYTES) {
+          this.host.log?.(`file download over ${MAX_FILE_BYTES >> 20} MB refused`);
+          return;
+        }
+        this.host.download?.({ name: args.name, data: data2 });
+        return;
+      }
+      if (!this.imageBridgeOn) return;
       const data = decodeBase64(base64);
       if (!data.length) return;
       this.decode({ kind: "file", data }, args);
@@ -7312,6 +8099,19 @@
       if (this.disposed) return;
       this.injected.push(typeof data === "string" ? new TextEncoder().encode(data) : data);
       this.flushInjected();
+    }
+    /**
+     * Writes bytes of our own at this very point of the stream: for the
+     * translations of OSC 1337 and OSC 50 (D5), called from `EngineHost.control`,
+     * where the original sequence has just been consumed, so the engines are at
+     * ground and later output still follows. Elsewhere it queues like `inject`.
+     */
+    injectNow(data) {
+      if (this.disposed) return;
+      const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+      if (this.injected.length || !this.term.atGround) return this.inject(bytes);
+      this.term.write(bytes);
+      this.host.forward(bytes, false);
     }
     flushInjected() {
       if (this.state !== "idle" || this.atOsc || this.atDcs || this.collecting || this.pendingBytes || !this.injected.length) return;
@@ -7434,14 +8234,17 @@
       this.term.dispose();
     }
   };
+  function printedText(raw) {
+    return raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "").replace(/\x1b[ -/]*[0-~]/g, "").replace(/\r\n/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+  }
   function oscEnd(data) {
     for (let i = 0; i < data.length; i++) {
       const b = data[i];
-      if (b === BEL) return i + 1;
+      if (b === BEL2) return i + 1;
       if (b === 24 || b === 26) return i + 1;
-      if (b === ESC) {
+      if (b === ESC2) {
         if (i + 1 >= data.length) return 0;
-        return data[i + 1] === BACKSLASH ? i + 2 : i;
+        return data[i + 1] === BACKSLASH2 ? i + 2 : i;
       }
     }
     return 0;
@@ -7452,21 +8255,21 @@
     const end = oscEnd(data);
     if (!end) return "incomplete";
     const last = data[end - 1];
-    if (last !== BEL && !(last === BACKSLASH && data[end - 2] === ESC)) return "other";
-    return { body: utf8.decode(data.subarray(3, last === BEL ? end - 1 : end - 2)), terminator: last === BEL ? "bel" : "st" };
+    if (last !== BEL2 && !(last === BACKSLASH2 && data[end - 2] === ESC2)) return "other";
+    return { body: utf83.decode(data.subarray(3, last === BEL2 ? end - 1 : end - 2)), terminator: last === BEL2 ? "bel" : "st" };
   }
-  var utf8 = new TextDecoder();
+  var utf83 = new TextDecoder();
   function classifyConEmu(data) {
     if (data.length < 2) return data.length === 0 || data[0] === 57 ? "incomplete" : "other";
     if (data[0] !== 57 || data[1] !== 59) return "other";
     const end = oscEnd(data);
     if (!end) return "incomplete";
     const last = data[end - 1];
-    if (last !== BEL && !(last === BACKSLASH && data[end - 2] === ESC)) return "other";
-    const terminator = last === BEL ? "bel" : "st";
-    const content = data.slice(0, last === BEL ? end - 1 : end - 2);
+    if (last !== BEL2 && !(last === BACKSLASH2 && data[end - 2] === ESC2)) return "other";
+    const terminator = last === BEL2 ? "bel" : "st";
+    const content = data.slice(0, last === BEL2 ? end - 1 : end - 2);
     const s = String.fromCharCode(...content.subarray(2, 6));
-    const text = (from) => utf8.decode(content.subarray(2 + from));
+    const text = (from) => utf83.decode(content.subarray(2 + from));
     const other = { kind: "dropped", content, terminator };
     switch (s[0]) {
       case "1":
@@ -7505,7 +8308,7 @@
     let head = "";
     for (let i = 0; i < Math.min(body.length, 512); i++) {
       const b = body[i];
-      if (b === BEL || b === ESC || b === 24 || b === 26) break;
+      if (b === BEL2 || b === ESC2 || b === 24 || b === 26) break;
       head += String.fromCharCode(b);
     }
     const maybe = (prefix) => prefix.startsWith(head) || head.startsWith(prefix);
@@ -7520,6 +8323,109 @@
       return /(^|:)type=read(:|$)/.test(meta) ? "clipboardRead" : "other";
     }
     return "other";
+  }
+
+  // src/core/downloads.ts
+  function consentMode(v) {
+    return v === "off" ? "off" : "ask";
+  }
+  var MAX_OPEN_URL = 2e3;
+  var UNSAFE_URL = /[\u0000-\u0020\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+  function parseOpenUrl(value) {
+    if (!value || !value.startsWith(":")) return void 0;
+    let text;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(decodeBase64(value.slice(1)));
+    } catch {
+      return void 0;
+    }
+    if (!text || text.length > MAX_OPEN_URL || UNSAFE_URL.test(text) || !/^https?:\/\//i.test(text)) return void 0;
+    try {
+      const u = new URL(text);
+      if (u.protocol !== "http:" && u.protocol !== "https:" || !u.hostname) return void 0;
+    } catch {
+      return void 0;
+    }
+    return text;
+  }
+  var RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+  function downloadFileName(name2) {
+    let n = (name2 ?? "").split(/[\\/]/).pop() ?? "";
+    n = n.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069<>:"|?*]/g, "_").replace(/^[. ]+|[. ]+$/g, "").slice(0, 128).replace(/[. ]+$/g, "");
+    if (!n || RESERVED.test(n)) return n ? `_${n}` : "download";
+    return n;
+  }
+  function formatSize(bytes) {
+    if (bytes < 1024) return `${bytes} byte${bytes === 1 ? "" : "s"}`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  // src/engine/translate.ts
+  function parseCursorShape(value) {
+    return value === "0" ? "block" : value === "1" ? "bar" : value === "2" ? "underline" : void 0;
+  }
+  function decscusr(shape, blink2) {
+    const steady = shape === "block" ? 2 : shape === "underline" ? 4 : 6;
+    return `\x1B[${blink2 ? steady - 1 : steady} q`;
+  }
+  var CLEAR_SCROLLBACK = "\x1B[3J";
+  var ST2 = "\x1B\\";
+  var hex2 = (n) => n.toString(16).padStart(2, "0");
+  function xrgb(rgb2) {
+    return `rgb:${hex2(rgb2 >> 16 & 255)}/${hex2(rgb2 >> 8 & 255)}/${hex2(rgb2 & 255)}`;
+  }
+  function hexColor(rgb2) {
+    return `#${hex2(rgb2 >> 16 & 255)}${hex2(rgb2 >> 8 & 255)}${hex2(rgb2 & 255)}`;
+  }
+  function dynamicColor(code, rgb2) {
+    return `\x1B]${code};${xrgb(rgb2)}${ST2}`;
+  }
+  var RESET_CURSOR_COLOR = `\x1B]112${ST2}`;
+  function paletteColor(index, rgb2) {
+    return `\x1B]4;${index};${xrgb(rgb2)}${ST2}`;
+  }
+  var ANSI_NAMES = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+  function paletteIndex(key3) {
+    const bright = key3.startsWith("br_");
+    const i = ANSI_NAMES.indexOf(bright ? key3.slice(3) : key3);
+    return i < 0 ? void 0 : i + (bright ? 8 : 0);
+  }
+  var IGNORED_COLOR_KEYS = ["bold", "link", "match", "underline", "badge"];
+  function parseColorValue(v) {
+    const idx = /^i:(\d{1,3})$/.exec(v);
+    if (idx) return Number(idx[1]) <= 255 ? { index: Number(idx[1]) } : void 0;
+    const m = /^(?:(?:cs:)?(?:srgb|rgb|p3):)?#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/i.exec(v);
+    if (!m) return void 0;
+    const h = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
+    return { rgb: parseInt(h, 16) };
+  }
+  function parseSetColors(value) {
+    if (!value) return void 0;
+    const eq = value.indexOf("=");
+    if (eq <= 0) return void 0;
+    const key3 = value.slice(0, eq);
+    const v = value.slice(eq + 1);
+    if (IGNORED_COLOR_KEYS.includes(key3)) return { kind: "ignored" };
+    if (key3 === "preset") return v ? { kind: "preset", name: v } : void 0;
+    if (key3 === "tab") {
+      if (v === "default") return { kind: "tab", color: void 0 };
+      const c = parseColorValue(v);
+      return c ? { kind: "tab", color: c } : void 0;
+    }
+    const color = parseColorValue(v);
+    if (!color) return void 0;
+    if (key3 === "fg") return { kind: "dynamic", code: 10, color };
+    if (key3 === "bg") return { kind: "dynamic", code: 11, color };
+    if (key3 === "curbg") return { kind: "dynamic", code: 12, color };
+    if (key3 === "selbg") return { kind: "override", name: "selectionBackground", color };
+    if (key3 === "selfg") return { kind: "override", name: "selectionForeground", color };
+    if (key3 === "curfg") return { kind: "override", name: "cursorAccent", color };
+    const index = paletteIndex(key3);
+    return index === void 0 ? void 0 : { kind: "palette", index, color };
+  }
+  function resolveColor(c, palette) {
+    return "rgb" in c ? c.rgb : palette[c.index];
   }
 
   // src/fileUri.ts
@@ -7569,7 +8475,8 @@
       case "input":
         return str(o.data) ? { type: "input", data: o.data, binary: o.binary === true } : void 0;
       case "resize":
-        return int(o.cols, 1, 2e3) && int(o.rows, 1, 1e3) && int(o.cellWidth, 1, 1e3) && int(o.cellHeight, 1, 1e3) ? { type: "resize", cols: o.cols, rows: o.rows, cellWidth: o.cellWidth, cellHeight: o.cellHeight } : void 0;
+        if (o.dpr !== void 0 && !(typeof o.dpr === "number" && Number.isFinite(o.dpr) && o.dpr > 0 && o.dpr <= 16)) return void 0;
+        return int(o.cols, 1, 2e3) && int(o.rows, 1, 1e3) && int(o.cellWidth, 1, 1e3) && int(o.cellHeight, 1, 1e3) ? { type: "resize", cols: o.cols, rows: o.rows, cellWidth: o.cellWidth, cellHeight: o.cellHeight, ...o.dpr === void 0 ? {} : { dpr: o.dpr } } : void 0;
       case "ack":
         return int(o.bytes, 0, 4294967295) ? { type: "ack", bytes: o.bytes } : void 0;
       case "copy":
@@ -7592,12 +8499,370 @@
     }
   }
 
+  // src/core/control.ts
+  function fail(error, message) {
+    return { ok: false, error, message };
+  }
+  var LIMITS = {
+    lineHeight: [1, 3],
+    letterSpacing: [-5, 20],
+    cursorWidth: [1, 10],
+    scrollback: [0, 1e6],
+    minimumContrastRatio: [1, 21],
+    /** OSC 50 `#+n`/`#-n` steps stay in this range (§5.7); a set must be in it too. */
+    fontSize: [6, 72]
+  };
+  function clamp(v, lo, hi) {
+    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
+  }
+  function isFontWeightString(v) {
+    return typeof v === "string" && /^(normal|bold|[1-9]00)$/.test(v);
+  }
+  var COLORS_KEY = "codeGty.colors";
+  var COLOR_NAMES = ["background", "foreground", "cursor", "cursorAccent", "selectionBackground", "selectionForeground", ...ANSI_KEYS];
+  var range = (lo, hi, integer = false) => (v) => typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi && (!integer || Number.isInteger(v)) ? void 0 : `must be ${integer ? "an integer" : "a number"} from ${lo} to ${hi}`;
+  var limit = (k, integer = false) => range(LIMITS[k][0], LIMITS[k][1], integer);
+  var boolean = (v) => typeof v === "boolean" ? void 0 : "must be true or false";
+  var oneOf = (...values) => (v) => typeof v === "string" && values.includes(v) ? void 0 : `must be one of ${values.join(", ")}`;
+  var orNull = (c) => (v) => v === null ? void 0 : c(v);
+  var fontWeight = (v) => isFontWeightString(v) || typeof v === "number" && Number.isFinite(v) && v >= 1 && v <= 1e3 ? void 0 : "must be normal, bold, or a weight from 1 to 1000";
+  var MAX_FONT_FAMILY = 1024;
+  var fontFamily = (v) => typeof v === "string" && v.length <= MAX_FONT_FAMILY && !/[\u0000-\u001f\u007f]/.test(v) ? void 0 : `must be a font family list of up to ${MAX_FONT_FAMILY} characters`;
+  var MAX_COLOR = 64;
+  function checkColor(v) {
+    return typeof v === "string" && v.length <= MAX_COLOR && normalizeColor(v) ? void 0 : "must be a colour such as #rrggbb";
+  }
+  var colors = (v) => {
+    if (!isPlainObject(v)) return "must be an object of colours";
+    for (const [k, c] of Object.entries(v)) {
+      if (!COLOR_NAMES.includes(k)) return `has an unknown colour ${JSON.stringify(k)}`;
+      const why = checkColor(c);
+      if (why) return `${k} ${why}`;
+    }
+    return void 0;
+  };
+  function key2(short, section2, name2, check) {
+    return { short, key: `${section2}.${name2}`, section: section2, name: name2, check };
+  }
+  var T = "terminal.integrated";
+  var CONTROL_KEYS = [
+    key2("font", "codeGty", "fontFamily", orNull(fontFamily)),
+    key2("size", "codeGty", "fontSize", orNull(limit("fontSize"))),
+    key2("lineHeight", T, "lineHeight", limit("lineHeight")),
+    key2("letterSpacing", T, "letterSpacing", limit("letterSpacing")),
+    key2("fontWeight", T, "fontWeight", fontWeight),
+    key2("fontWeightBold", T, "fontWeightBold", fontWeight),
+    key2("cursorStyle", T, "cursorStyle", oneOf("block", "line", "underline")),
+    key2("cursorBlinking", T, "cursorBlinking", boolean),
+    key2("cursorWidth", T, "cursorWidth", limit("cursorWidth", true)),
+    key2("drawBoldTextInBrightColors", T, "drawBoldTextInBrightColors", boolean),
+    key2("minimumContrastRatio", T, "minimumContrastRatio", limit("minimumContrastRatio")),
+    key2("customGlyphs", T, "customGlyphs", boolean),
+    key2("scrollback", T, "scrollback", limit("scrollback", true)),
+    key2("colors", "codeGty", "colors", colors),
+    key2("highlightCursorLine", "codeGty", "highlightCursorLine", boolean),
+    key2("bell", T, "enableBell", boolean)
+  ];
+  var byShort = new Map(CONTROL_KEYS.map((k) => [k.short, k]));
+  var byKey = new Map(CONTROL_KEYS.map((k) => [k.key, k]));
+  var SETTINGS_NAMESPACES = ["codeGty.", "terminal.integrated.", "editor.", "gty."];
+  function lookupKey(name2) {
+    const k = byShort.get(name2) ?? byKey.get(name2);
+    if (k) return { ok: true, key: k };
+    const m = /^(?:codeGty\.)?colors\.(.+)$/.exec(name2);
+    if (m) {
+      if (COLOR_NAMES.includes(m[1])) return { ok: true, key: byKey.get(COLORS_KEY), color: m[1] };
+      return fail("unknownKey", `unknown colour ${JSON.stringify(m[1])}; colours: ${COLOR_NAMES.join(", ")}`);
+    }
+    if (SETTINGS_NAMESPACES.some((p) => name2.startsWith(p))) return fail("notAllowed", `${name2} cannot be changed from the terminal`);
+    return fail("unknownKey", `unknown key ${JSON.stringify(name2)}`);
+  }
+  function checkValue(ref, value) {
+    const why = ref.color !== void 0 ? checkColor(value) : ref.key.check(value);
+    if (why) return fail("badValue", `${ref.color !== void 0 ? `colors.${ref.color}` : ref.key.short} ${why}`);
+    return { ok: true, value: isPlainObject(value) ? { ...value } : value };
+  }
+  function setOverride(overrides, name2, value) {
+    const ref = lookupKey(name2);
+    if (!ref.ok) return ref;
+    const checked = checkValue(ref, value);
+    if (!checked.ok) return checked;
+    const next = { ...overrides };
+    if (ref.color !== void 0) next[COLORS_KEY] = { ...colorMap(overrides[COLORS_KEY]), [ref.color]: checked.value };
+    else next[ref.key.key] = checked.value;
+    return { ok: true, overrides: next };
+  }
+  function unsetOverride(overrides, name2) {
+    const ref = lookupKey(name2);
+    if (!ref.ok) return ref;
+    const next = { ...overrides };
+    if (ref.color !== void 0) {
+      const c = { ...colorMap(overrides[COLORS_KEY]) };
+      delete c[ref.color];
+      if (Object.keys(c).length) next[COLORS_KEY] = c;
+      else delete next[COLORS_KEY];
+    } else {
+      delete next[ref.key.key];
+    }
+    return { ok: true, overrides: next };
+  }
+  function overridesAfterProfileSwitch(overrides, profile2) {
+    const next = { ...overrides };
+    for (const k of Object.keys(profile2)) {
+      if (k !== COLORS_KEY) {
+        delete next[k];
+        continue;
+      }
+      const c = { ...colorMap(next[COLORS_KEY]) };
+      for (const name2 of Object.keys(colorMap(profile2[k]))) delete c[name2];
+      if (Object.keys(c).length) next[COLORS_KEY] = c;
+      else delete next[COLORS_KEY];
+    }
+    return next;
+  }
+  function layeredReader(read, layers) {
+    const o = layers?.overrides;
+    const p = layers?.profile;
+    if (isEmpty(o) && isEmpty(p)) return read;
+    return (section2, name2) => {
+      const full = `${section2}.${name2}`;
+      if (full === COLORS_KEY) {
+        const base = read(section2, name2);
+        if (!has(o, full) && !has(p, full)) return base;
+        return { ...colorMap(base), ...colorMap(p?.[full]), ...colorMap(o?.[full]) };
+      }
+      if (has(o, full)) return o[full];
+      if (has(p, full)) return p[full];
+      return read(section2, name2);
+    };
+  }
+  function profileValues(obj) {
+    const values = {};
+    const ignored = [];
+    if (!isPlainObject(obj)) return { values, ignored };
+    for (const [k, v] of Object.entries(obj)) {
+      const ck = byKey.get(k);
+      if (!ck) {
+        ignored.push(k);
+      } else if (k === COLORS_KEY) {
+        if (!isPlainObject(v)) {
+          ignored.push(k);
+          continue;
+        }
+        const c = {};
+        for (const [name2, value] of Object.entries(v)) {
+          if (COLOR_NAMES.includes(name2) && !checkColor(value)) c[name2] = value;
+          else ignored.push(`${k}.${name2}`);
+        }
+        if (Object.keys(c).length) values[k] = c;
+      } else if (ck.check(v)) {
+        ignored.push(k);
+      } else {
+        values[k] = v;
+      }
+    }
+    return { values, ignored };
+  }
+  function restoreProfile(raw) {
+    if (!isPlainObject(raw) || typeof raw.spec !== "string" || !raw.spec) return void 0;
+    return { spec: raw.spec, values: profileValues(raw.values).values };
+  }
+  var MAX_PROFILE_BYTES = 1024 * 1024;
+  function parseProfileSpec(spec) {
+    if (spec === "") return { kind: "none" };
+    const m = /^([A-Z][A-Z0-9_]*):/.exec(spec);
+    if (!m) return { kind: "name", name: spec };
+    const rest = spec.slice(m[0].length);
+    switch (m[1]) {
+      case "NAME":
+        return { kind: "name", name: rest };
+      case "SETTINGS_PATH":
+        return isAbsolutePath(rest) ? { kind: "path", path: rest } : fail("badValue", `SETTINGS_PATH needs an absolute path, not ${JSON.stringify(rest)}`);
+      case "SETTINGS_PTR": {
+        const at = rest.lastIndexOf(":");
+        if (at < 0) return fail("badValue", "SETTINGS_PTR needs <path>:<pointer>");
+        const path = rest.slice(0, at);
+        const pointer = parsePointer(rest.slice(at + 1).replace(/%3A/gi, ":"));
+        if (!isAbsolutePath(path)) return fail("badValue", `SETTINGS_PTR needs an absolute path, not ${JSON.stringify(path)}`);
+        if (!pointer) return fail("badValue", `${JSON.stringify(rest.slice(at + 1))} is not a JSON Pointer (it starts with / and escapes ~ as ~0, / as ~1, : as %3A)`);
+        return { kind: "pointer", path, pointer };
+      }
+      case "SETTINGS_INLINE": {
+        const bytes = decodeBase64(rest);
+        if (bytes.length > MAX_PROFILE_BYTES) return fail("badValue", "SETTINGS_INLINE is larger than 1 MiB");
+        try {
+          return { kind: "inline", text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+        } catch {
+          return fail("badValue", "SETTINGS_INLINE is not base64 of UTF-8 text");
+        }
+      }
+      default:
+        return fail("unsupportedSpec", `profile spec prefix ${m[1]}: is not supported`);
+    }
+  }
+  function isAbsolutePath(p) {
+    return p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]+\\/.test(p);
+  }
+  async function resolveProfileSpec(spec, sources) {
+    const parsed = parseProfileSpec(spec);
+    if ("ok" in parsed) return parsed;
+    const done = (obj) => ({ ok: true, spec, ...profileValues(obj) });
+    switch (parsed.kind) {
+      case "none":
+        return { ok: true, spec, values: {}, ignored: [] };
+      case "name": {
+        const all = sources.profiles;
+        if (!isPlainObject(all) || !Object.prototype.hasOwnProperty.call(all, parsed.name) || !isPlainObject(all[parsed.name])) {
+          return fail("profileNotFound", `no settings profile named ${JSON.stringify(parsed.name)} in codeGty.settingsProfiles`);
+        }
+        return done(all[parsed.name]);
+      }
+      case "inline": {
+        let obj;
+        try {
+          obj = parseJsonc(parsed.text);
+        } catch (e) {
+          return fail("badValue", `SETTINGS_INLINE is not JSON: ${e.message}`);
+        }
+        return isPlainObject(obj) ? done(obj) : fail("badValue", "SETTINGS_INLINE is not a JSON object");
+      }
+      case "path":
+      case "pointer": {
+        if (!sources.readText) return fail("badSettingsFile", "settings files cannot be read here");
+        let text;
+        try {
+          text = await sources.readText(parsed.path);
+        } catch (e) {
+          return fail("badSettingsFile", `cannot read ${parsed.path}: ${e.message}`);
+        }
+        if (text.length > MAX_PROFILE_BYTES) return fail("badSettingsFile", `${parsed.path} is larger than 1 MiB`);
+        let doc;
+        try {
+          doc = parseJsonc(text);
+        } catch (e) {
+          const at = /position (\d+)/.exec(e.message);
+          return fail("badSettingsFile", `${parsed.path} is not JSON${at ? ` (at position ${at[1]})` : ""}`);
+        }
+        const obj = parsed.kind === "pointer" ? resolvePointer(doc, parsed.pointer) : doc;
+        if (obj === void 0) return fail("badSettingsFile", `nothing at that pointer in ${parsed.path}`);
+        return isPlainObject(obj) ? done(obj) : fail("badSettingsFile", `not a JSON object${parsed.kind === "pointer" ? " at that pointer" : ""} in ${parsed.path}`);
+      }
+    }
+  }
+  function isInlineSpec(spec) {
+    const p = parseProfileSpec(spec);
+    return !("ok" in p) && p.kind === "inline";
+  }
+  function specForName(name2) {
+    return /^[A-Z][A-Z0-9_]*:/.test(name2) ? `NAME:${name2}` : name2;
+  }
+  function profileLabel(spec) {
+    const p = parseProfileSpec(spec);
+    if ("ok" in p) return spec;
+    const base = (path) => path.split(/[\\/]/).pop() || path;
+    switch (p.kind) {
+      case "none":
+        return "";
+      case "name":
+        return p.name;
+      case "path":
+        return base(p.path);
+      case "pointer":
+        return `${base(p.path)}#/${p.pointer.join("/")}`;
+      case "inline":
+        return "inline";
+    }
+  }
+  function profilePicks(profiles, active) {
+    const names = isPlainObject(profiles) ? Object.keys(profiles).filter((n) => n && isPlainObject(profiles[n])) : [];
+    const mark = (spec) => spec === (active ?? "") ? "active" : void 0;
+    const picks = names.map((n) => ({ label: n, description: mark(specForName(n)), action: "switch", spec: specForName(n) }));
+    picks.push({ label: "None", description: mark("") ?? "use the settings", action: "switch", spec: "" });
+    picks.push({ label: "From File\u2026", action: "file", spec: "" });
+    return picks;
+  }
+  function parsePointer(pointer) {
+    if (pointer === "") return [];
+    if (!pointer.startsWith("/")) return void 0;
+    const tokens = pointer.slice(1).split("/");
+    if (tokens.some((t) => /~(?![01])/.test(t))) return void 0;
+    return tokens.map((t) => t.replace(/~1/g, "/").replace(/~0/g, "~"));
+  }
+  function resolvePointer(doc, tokens) {
+    let cur = doc;
+    for (const t of tokens) {
+      if (Array.isArray(cur)) {
+        if (!/^(0|[1-9][0-9]*)$/.test(t) || Number(t) >= cur.length) return void 0;
+        cur = cur[Number(t)];
+      } else if (isPlainObject(cur) && Object.prototype.hasOwnProperty.call(cur, t)) {
+        cur = cur[t];
+      } else {
+        return void 0;
+      }
+    }
+    return cur;
+  }
+  function parseJsonc(text) {
+    let out = "";
+    let i = 0;
+    const n = text.length;
+    let comma = -1;
+    let prev = "";
+    if (text.charCodeAt(0) === 65279) {
+      out = " ";
+      i = 1;
+    }
+    while (i < n) {
+      const c = text[i];
+      if (c === '"') {
+        let j = i + 1;
+        while (j < n && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+        out += text.slice(i, j + 1);
+        i = j + 1;
+        comma = -1;
+        prev = '"';
+      } else if (c === "/" && text[i + 1] === "/") {
+        const nl = text.indexOf("\n", i);
+        const end = nl < 0 ? n : nl;
+        out += " ".repeat(end - i);
+        i = end;
+      } else if (c === "/" && text[i + 1] === "*") {
+        const close = text.indexOf("*/", i + 2);
+        if (close < 0) throw new SyntaxError(`Unterminated comment at position ${i}`);
+        out += text.slice(i, close + 2).replace(/[^\n]/g, " ");
+        i = close + 2;
+      } else {
+        if ((c === "}" || c === "]") && comma >= 0) out = `${out.slice(0, comma)} ${out.slice(comma + 1)}`;
+        if (!/\s/.test(c)) {
+          comma = c === "," && prev !== "" && !"[{,:".includes(prev) ? out.length : -1;
+          prev = c;
+        }
+        out += c;
+        i++;
+      }
+    }
+    return JSON.parse(out);
+  }
+  function isPlainObject(v) {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+  }
+  function has(o, k) {
+    return !!o && Object.prototype.hasOwnProperty.call(o, k);
+  }
+  function isEmpty(o) {
+    return !o || Object.keys(o).length === 0;
+  }
+  function colorMap(v) {
+    return isPlainObject(v) ? v : {};
+  }
+
   // src/core/config.ts
   var BUNDLED_FONT = "'IosevkaTerm Nerd Font Mono', monospace";
   var BUNDLED_FAMILIES = ["IosevkaTerm Nerd Font Mono", "JetBrainsMono Nerd Font Mono"];
-  function buildWebviewConfig(read, platform) {
+  function buildWebviewConfig(settings, platform, layers) {
+    const read = layeredReader(settings, layers);
     const reader = (section2) => ({
-      get: (key2, fallback) => read(section2, key2) ?? fallback
+      get: (key3, fallback) => read(section2, key3) ?? fallback
     });
     const t = reader("terminal.integrated");
     const g = reader("codeGty");
@@ -7605,23 +8870,24 @@
     const sendKeys = t.get("sendKeybindingsToShell", false);
     const cursor = t.get("cursorStyle", "block");
     const gtyFont = g.get("fontFamily");
-    const fontFamily = gtyFont === null ? t.get("fontFamily") || editor.get("fontFamily") || BUNDLED_FONT : gtyFont?.trim() || BUNDLED_FONT;
+    const fontFamily2 = gtyFont === null ? t.get("fontFamily") || editor.get("fontFamily") || BUNDLED_FONT : gtyFont?.trim() || BUNDLED_FONT;
     const rightClickDefault = platform === "windows" ? "copyPaste" : platform === "mac" ? "selectWord" : "default";
-    const weight = (v, fallback) => typeof v === "number" ? String(v) : typeof v === "string" && /^(normal|bold|[1-9]00)$/.test(v) ? v : fallback;
+    const weight = (v, fallback) => typeof v === "number" ? String(v) : isFontWeightString(v) ? v : fallback;
     return {
-      fontFamily,
+      fontFamily: fontFamily2,
       fontSize: g.get("fontSize") || t.get("fontSize") || editor.get("fontSize") || 14,
-      lineHeight: clamp(t.get("lineHeight", 1), 1, 3),
-      letterSpacing: clamp(t.get("letterSpacing", 0), -5, 20),
+      lineHeight: clamp(t.get("lineHeight", 1), ...LIMITS.lineHeight),
+      letterSpacing: clamp(t.get("letterSpacing", 0), ...LIMITS.letterSpacing),
       fontWeight: weight(t.get("fontWeight"), "normal"),
       fontWeightBold: weight(t.get("fontWeightBold"), "bold"),
       cursorStyle: cursor === "line" ? "bar" : cursor === "underline" ? "underline" : "block",
       cursorBlink: t.get("cursorBlinking", false),
-      cursorWidth: clamp(t.get("cursorWidth", 1), 1, 10),
-      scrollback: clamp(t.get("scrollback", 1e3), 0, 1e6),
+      cursorWidth: clamp(t.get("cursorWidth", 1), ...LIMITS.cursorWidth),
+      scrollback: clamp(t.get("scrollback", 1e3), ...LIMITS.scrollback),
       drawBoldTextInBrightColors: t.get("drawBoldTextInBrightColors", true),
-      minimumContrastRatio: clamp(t.get("minimumContrastRatio", 4.5), 1, 21),
+      minimumContrastRatio: clamp(t.get("minimumContrastRatio", 4.5), ...LIMITS.minimumContrastRatio),
       customGlyphs: t.get("customGlyphs", true),
+      highlightCursorLine: g.get("highlightCursorLine", false),
       wordSeparators: t.get("wordSeparators", " ()[]{}',\"`\u2500\u2018\u2019\u201C\u201D|"),
       kittyKeyboard: g.get("kittyKeyboard", true),
       images: g.get("images", true),
@@ -7640,13 +8906,622 @@
       accessibility: editor.get("accessibilitySupport") === "on"
     };
   }
-  function clamp(v, lo, hi) {
-    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
+
+  // src/core/sign.ts
+  var MAC_DOMAIN = "gty-ctl-v1";
+  var CHALLENGE_TTL_MS = 1e4;
+  var MAX_CHALLENGES = 8;
+  var CHALLENGE_BYTES = 16;
+  var TOKEN_PATTERN = /^[0-9a-f]{32}$/;
+  var REFUSAL_TEXT = {
+    notSigned: "not signed locally and no GTY_CTL_TOKEN",
+    unknownChallenge: "the challenge is unknown to this tab",
+    usedChallenge: "the challenge was already used",
+    expiredChallenge: "the challenge expired",
+    otherTab: "the challenge is from another tab",
+    wrongMac: "the signature does not match",
+    noLocalSecret: "there is no local secret on the terminal's machine",
+    noToken: "this terminal has no GTY_CTL_TOKEN"
+  };
+  function byCodePoint(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; ) {
+      const x = a.codePointAt(i);
+      const y = b.codePointAt(i);
+      if (x !== y) return x < y ? -1 : 1;
+      i += x > 65535 ? 2 : 1;
+    }
+    return a.length - b.length;
+  }
+  function canonicalJson(v) {
+    if (v === null) return "null";
+    switch (typeof v) {
+      case "boolean":
+        return v ? "true" : "false";
+      case "number":
+        if (!Number.isFinite(v)) throw new Error("not a JSON number");
+        return String(v);
+      case "string":
+        return JSON.stringify(v);
+      case "object":
+        if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+        return `{${Object.keys(v).sort(byCodePoint).map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(",")}}`;
+      default:
+        throw new Error(`not JSON: ${typeof v}`);
+    }
+  }
+  function macMessage(kind, challenge, request2) {
+    const rest = {};
+    for (const [k, val] of Object.entries(request2)) if (k !== "proof") rest[k] = val;
+    return `${MAC_DOMAIN}
+${kind}
+${challenge}
+${canonicalJson(rest)}`;
+  }
+  function readProof(p) {
+    if (p === void 0) return void 0;
+    if (typeof p !== "object" || p === null || Array.isArray(p)) return "malformed";
+    const { kind, challenge, mac } = p;
+    if (kind !== "local" && kind !== "token" || typeof challenge !== "string" || typeof mac !== "string" || challenge.length > 64 || mac.length > 128) return "malformed";
+    return { kind, challenge, mac };
+  }
+  function sameBytes(a, b) {
+    let diff = a.length ^ b.length;
+    const n = Math.max(a.length, b.length);
+    for (let i = 0; i < n; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+    return diff === 0;
+  }
+  function sameText(a, b) {
+    const e = new TextEncoder();
+    return sameBytes(e.encode(a), e.encode(b));
+  }
+  var webCrypto = () => globalThis.crypto;
+  function randomBytes(n) {
+    const c = webCrypto();
+    if (!c?.getRandomValues) throw new Error("no secure random number generator");
+    return c.getRandomValues(new Uint8Array(n));
+  }
+  function newToken() {
+    return [...randomBytes(16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  var K = new Uint32Array([
+    1116352408,
+    1899447441,
+    3049323471,
+    3921009573,
+    961987163,
+    1508970993,
+    2453635748,
+    2870763221,
+    3624381080,
+    310598401,
+    607225278,
+    1426881987,
+    1925078388,
+    2162078206,
+    2614888103,
+    3248222580,
+    3835390401,
+    4022224774,
+    264347078,
+    604807628,
+    770255983,
+    1249150122,
+    1555081692,
+    1996064986,
+    2554220882,
+    2821834349,
+    2952996808,
+    3210313671,
+    3336571891,
+    3584528711,
+    113926993,
+    338241895,
+    666307205,
+    773529912,
+    1294757372,
+    1396182291,
+    1695183700,
+    1986661051,
+    2177026350,
+    2456956037,
+    2730485921,
+    2820302411,
+    3259730800,
+    3345764771,
+    3516065817,
+    3600352804,
+    4094571909,
+    275423344,
+    430227734,
+    506948616,
+    659060556,
+    883997877,
+    958139571,
+    1322822218,
+    1537002063,
+    1747873779,
+    1955562222,
+    2024104815,
+    2227730452,
+    2361852424,
+    2428436474,
+    2756734187,
+    3204031479,
+    3329325298
+  ]);
+  function sha256(data) {
+    const h = new Uint32Array([1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]);
+    const total = Math.ceil((data.length + 9) / 64) * 64;
+    const m = new Uint8Array(total);
+    m.set(data);
+    m[data.length] = 128;
+    const bits2 = data.length * 8;
+    const view = new DataView(m.buffer);
+    view.setUint32(total - 8, Math.floor(bits2 / 4294967296));
+    view.setUint32(total - 4, bits2 >>> 0);
+    const w = new Uint32Array(64);
+    const rotr = (x, n) => x >>> n | x << 32 - n;
+    for (let off = 0; off < total; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1 >>> 0;
+      }
+      let [a, b, c, d, e, f, g, hh] = h;
+      for (let i = 0; i < 64; i++) {
+        const t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + (e & f ^ ~e & g) + K[i] + w[i] >>> 0;
+        const t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + (a & b ^ a & c ^ b & c) >>> 0;
+        hh = g;
+        g = f;
+        f = e;
+        e = d + t1 >>> 0;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2 >>> 0;
+      }
+      h[0] += a;
+      h[1] += b;
+      h[2] += c;
+      h[3] += d;
+      h[4] += e;
+      h[5] += f;
+      h[6] += g;
+      h[7] += hh;
+    }
+    const out = new Uint8Array(32);
+    const ov = new DataView(out.buffer);
+    for (let i = 0; i < 8; i++) ov.setUint32(i * 4, h[i]);
+    return out;
+  }
+  function hmacSha256Portable(key3, message) {
+    const block2 = new Uint8Array(64);
+    block2.set(key3.length > 64 ? sha256(key3) : key3);
+    const inner = new Uint8Array(64 + message.length);
+    const outer = new Uint8Array(64 + 32);
+    for (let i = 0; i < 64; i++) {
+      inner[i] = block2[i] ^ 54;
+      outer[i] = block2[i] ^ 92;
+    }
+    inner.set(message, 64);
+    outer.set(sha256(inner), 64);
+    return sha256(outer);
+  }
+  function hmacImplementation() {
+    return webCrypto()?.subtle ? "webcrypto" : "typescript";
+  }
+  async function hmacSha256(key3, message) {
+    const subtle = webCrypto()?.subtle;
+    if (subtle) {
+      try {
+        const k = await subtle.importKey("raw", key3, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        return new Uint8Array(await subtle.sign("HMAC", k, message));
+      } catch {
+      }
+    }
+    return hmacSha256Portable(key3, message);
+  }
+  async function macMatches(key3, message, mac) {
+    const want = await hmacSha256(key3, new TextEncoder().encode(message));
+    return sameText(encodeBase64(want), mac);
+  }
+  var live = /* @__PURE__ */ new Set();
+  var RETIRED = 32;
+  var monotonic = () => typeof performance !== "undefined" ? performance.now() : Date.now();
+  var ChallengeStore = class {
+    constructor(now = monotonic) {
+      this.now = now;
+    }
+    entries = [];
+    /** Recently used or expired ones, only to say which in a refusal. */
+    retired = [];
+    get outstanding() {
+      this.prune();
+      return this.entries.length;
+    }
+    issue() {
+      this.prune();
+      const value = encodeBase64(randomBytes(CHALLENGE_BYTES));
+      const e = { value, issued: this.now(), store: this };
+      this.entries.push(e);
+      live.add(e);
+      while (this.entries.length > MAX_CHALLENGES) this.drop(this.entries[0]);
+      return value;
+    }
+    /** Uses up `challenge` wherever it was issued, and says whether it was this tab's and still good. */
+    take(challenge) {
+      let found;
+      for (const e of live) if (sameText(e.value, challenge)) found = e;
+      if (found) {
+        const store = found.store;
+        const expired = store.now() - found.issued > CHALLENGE_TTL_MS;
+        store.drop(found);
+        store.retire(found.value, expired ? "expiredChallenge" : "usedChallenge");
+        if (store !== this) return "otherTab";
+        return expired ? "expiredChallenge" : "ok";
+      }
+      let why = "unknownChallenge";
+      for (const r of this.retired) if (sameText(r.value, challenge)) why = r.why;
+      return why;
+    }
+    /** The tab is gone: its challenges with it. */
+    dispose() {
+      for (const e of this.entries) live.delete(e);
+      this.entries = [];
+    }
+    drop(e) {
+      this.entries = this.entries.filter((x) => x !== e);
+      live.delete(e);
+    }
+    retire(value, why) {
+      this.retired.push({ value, why });
+      if (this.retired.length > RETIRED) this.retired.shift();
+    }
+    prune() {
+      const t = this.now();
+      for (const e of [...this.entries]) {
+        if (t - e.issued > CHALLENGE_TTL_MS) {
+          this.drop(e);
+          this.retire(e.value, "expiredChallenge");
+        }
+      }
+    }
+  };
+
+  // src/core/ctl.ts
+  var CTL_VERSION = 1;
+  var MAX_CTL_ID = 128;
+  var MAX_MESSAGE = 500;
+  var MAX_IGNORED = 32;
+  var MAX_IGNORED_LENGTH = 64;
+  var utf84 = new TextDecoder("utf-8", { fatal: true });
+  function decodeCtlRequest(value) {
+    if (!value) return { ok: false, id: void 0, message: "empty request" };
+    let doc;
+    try {
+      doc = JSON.parse(utf84.decode(decodeBase64(value)));
+    } catch {
+      return { ok: false, id: void 0, message: "the request is not base64 of UTF-8 JSON" };
+    }
+    if (!isPlainObject(doc)) return { ok: false, id: void 0, message: "the request is not a JSON object" };
+    const id = doc.id;
+    if (typeof id !== "string" || !id || id.length > MAX_CTL_ID) return { ok: false, id: void 0, message: `the request has no id (a string of 1 to ${MAX_CTL_ID} characters)` };
+    if (doc.v !== CTL_VERSION) return { ok: false, id, message: `unsupported protocol version ${JSON.stringify(doc.v)}; this terminal speaks ${CTL_VERSION}` };
+    if (typeof doc.op !== "string" || !doc.op) return { ok: false, id, message: "the request has no op" };
+    return { ok: true, request: { id, op: doc.op, fields: doc } };
+  }
+  function encodeCtlReply(reply) {
+    return encodeBase64(new TextEncoder().encode(JSON.stringify(reply)));
+  }
+  function okReply(id, fields = {}) {
+    const r = { v: 1, id, ok: true, ...fields };
+    r.v = 1;
+    r.id = id;
+    r.ok = true;
+    return r;
+  }
+  function errorReply(id, error, message, extra = {}) {
+    const m = message.length > MAX_MESSAGE ? `${message.slice(0, MAX_MESSAGE)}\u2026` : message;
+    return { v: 1, id, ok: false, error, message: m, ...extra };
+  }
+  var READ_ONLY_KEYS = [
+    { short: "osc52", name: "osc52", fallback: "write" },
+    { short: "notifications", name: "notifications", fallback: "unfocused" },
+    { short: "images", name: "images", fallback: true },
+    { short: "progress", name: "progress", fallback: true },
+    { short: "programSettings", name: "programSettings", fallback: "save" },
+    { short: "settingsProfile", name: "settingsProfile", fallback: "" }
+  ];
+  function readOnlyKey(name2) {
+    return READ_ONLY_KEYS.find((k) => k.short === name2 || `codeGty.${k.name}` === name2);
+  }
+  function effective(cfg, k) {
+    switch (k.short) {
+      case "font":
+        return cfg.fontFamily;
+      case "size":
+        return cfg.fontSize;
+      case "cursorStyle":
+        return cfg.cursorStyle === "bar" ? "line" : cfg.cursorStyle;
+      case "cursorBlinking":
+        return cfg.cursorBlink;
+      case "bell":
+        return cfg.enableBell;
+      case "colors":
+        return cfg.colors;
+      default:
+        return cfg[k.name];
+    }
+  }
+  function colorsOf(s) {
+    const c = s?.[COLORS_KEY];
+    return isPlainObject(c) ? c : {};
+  }
+  function layerFor(ctx, ref) {
+    const { overrides, profile: profile2 } = ctx.layers();
+    const full = ref.key.key;
+    const own = (s) => !!s && Object.prototype.hasOwnProperty.call(s, full);
+    if (ref.key.key === COLORS_KEY) {
+      const sub = (s) => ref.color === void 0 ? Object.keys(colorsOf(s)).length > 0 : Object.prototype.hasOwnProperty.call(colorsOf(s), ref.color);
+      if (sub(overrides)) return "override";
+      if (sub(profile2)) return "profile";
+      if (ref.color !== void 0) return ctx.config().colors[ref.color] === void 0 ? "default" : "settings";
+      return ctx.inspect(full) ? "settings" : "default";
+    }
+    if (own(overrides)) return "override";
+    if (own(profile2)) return "profile";
+    return ctx.inspect(full) ? "settings" : "default";
+  }
+  function info(ctx, ref) {
+    const cfg = ctx.config();
+    if (ref.color !== void 0) {
+      return { key: `${COLORS_KEY}.${ref.color}`, short: `colors.${ref.color}`, value: cfg.colors[ref.color] ?? null, layer: layerFor(ctx, ref) };
+    }
+    return { key: ref.key.key, short: ref.key.short, value: effective(cfg, ref.key), layer: layerFor(ctx, ref) };
+  }
+  function readOnlyInfo(ctx, k) {
+    const full = `codeGty.${k.name}`;
+    return { key: full, short: k.short, value: ctx.readSetting(k.name, k.fallback), layer: ctx.inspect(full) ? "settings" : "default" };
+  }
+  var fail2 = (error, message) => ({ ok: false, error, message });
+  var asReply = (id, r) => errorReply(id, r.error, r.message);
+  function persistRequested(f, claim) {
+    const p = f.persist;
+    if (p !== void 0 && p !== false && p !== true && p !== "user" && p !== "workspace" && p !== "file") {
+      return fail2("badValue", 'persist must be true, "user", "workspace" or "file"');
+    }
+    const proof = readProof(f.proof);
+    if (proof === "malformed") return fail2("badValue", 'proof must be {"kind": "local" or "token", "challenge": \u2026, "mac": \u2026}');
+    if ((p === void 0 || p === false) && !proof) return { ok: true, save: void 0 };
+    const scope = p === "user" || p === "workspace" || p === "file" ? p : "auto";
+    return { ok: true, save: { scope, proof, claim, fields: f } };
+  }
+  function refusedReply(id, reason) {
+    return errorReply(id, "notTrusted", `applied to this tab; not saved: ${REFUSAL_TEXT[reason]}`, { reason, applied: "tab" });
+  }
+  function deniedReply(id) {
+    return errorReply(id, "denied", 'codeGty.programSettings is "off": programs cannot change this terminal');
+  }
+  function tabOnlyReply(id) {
+    return errorReply(id, "denied", 'applied to this tab; not saved: codeGty.programSettings is "tab", so nothing is saved', { applied: "tab" });
+  }
+  async function refusal(id, save, ctx) {
+    if (ctx.programSettings() !== "save") return tabOnlyReply(id);
+    const { proof, claim } = save;
+    if (!proof) return refusedReply(id, "notSigned");
+    if (claim !== "ok") return refusedReply(id, claim ?? "unknownChallenge");
+    const mac = await ctx.verifyMac(proof.kind, macMessage(proof.kind, proof.challenge, save.fields), proof.mac);
+    return mac === "ok" ? void 0 : refusedReply(id, mac);
+  }
+  function settingChanges(sets, unsets) {
+    const changes = [];
+    const keys = [];
+    const add = (name2, value) => {
+      const ref = lookupKey(name2);
+      if (!ref.ok) return ref;
+      let v;
+      if (value) {
+        const checked = checkValue(ref, value.set);
+        if (!checked.ok) return checked;
+        v = checked.value;
+      }
+      const color = ref.color;
+      const key3 = ref.key.key;
+      if (!keys.includes(key3)) keys.push(key3);
+      changes.push({
+        key: key3,
+        change: color === void 0 ? () => v : (current) => {
+          const next = { ...isPlainObject(current) ? current : {} };
+          if (value) next[color] = v;
+          else delete next[color];
+          return Object.keys(next).length ? next : void 0;
+        }
+      });
+      return { ok: true };
+    };
+    for (const [name2, value] of sets) {
+      const r = add(name2, { set: value });
+      if (!r.ok) return r;
+    }
+    for (const name2 of unsets) {
+      const r = add(name2, void 0);
+      if (!r.ok) return r;
+    }
+    return { ok: true, changes, keys };
+  }
+  async function persistChange(id, ctx, save, sets, unsets, fields) {
+    const checked = ctx.checkOverrides(sets, unsets);
+    if (!checked.ok) return asReply(id, checked);
+    const plan = settingChanges(sets, unsets);
+    if (!plan.ok) return asReply(id, plan);
+    const toTab = (reply) => {
+      const r2 = ctx.changeOverrides(sets, unsets);
+      return r2.ok ? reply : asReply(id, r2);
+    };
+    const refused = await refusal(id, save, ctx);
+    if (refused) return toTab(refused);
+    const saved = await ctx.saveSettings(plan.changes, save.scope);
+    if (!saved.ok) return toTab(errorReply(id, saved.error, `applied to this tab; not saved: ${saved.message}`, { applied: "tab" }));
+    const r = ctx.changeOverrides([], [...sets.map(([n]) => n), ...unsets]);
+    if (!r.ok) return asReply(id, r);
+    return okReply(id, { ...fields(), ...savedFields(ctx, plan.keys, saved.scope) });
+  }
+  function savedFields(ctx, keys, scope) {
+    const profile2 = ctx.layers().profile;
+    const shadowed = !!profile2 && keys.some((k) => Object.prototype.hasOwnProperty.call(profile2, k));
+    return { saved: keys, scope, ...shadowed ? { shadowedBy: "profile" } : {} };
+  }
+  function handleCtl(req, ctx) {
+    const { id, op, fields: f } = req;
+    const off = ctx.programSettings() === "off";
+    const named = f.proof?.challenge;
+    const claim = typeof named === "string" && named.length <= 64 ? ctx.takeChallenge(named) : void 0;
+    switch (op) {
+      case "hello":
+        return okReply(id, {
+          version: ctx.info.version,
+          ui: ctx.info.ui,
+          os: ctx.info.os,
+          persist: ctx.info.ui === "vscode" || ctx.info.ui === "code-server" ? ["user", "workspace"] : ["file"],
+          keys: CONTROL_KEYS.map((k) => ({ short: k.short, key: k.key }))
+        });
+      case "challenge":
+        if (off) return deniedReply(id);
+        if (ctx.programSettings() === "tab") return errorReply(id, "denied", 'codeGty.programSettings is "tab": nothing is saved, so there is no challenge to sign');
+        return okReply(id, { challenge: ctx.issueChallenge(), ttlMs: CHALLENGE_TTL_MS });
+      case "get":
+        return get(id, f, ctx);
+      case "set":
+        return off ? deniedReply(id) : set(id, f, ctx, claim);
+      case "unset":
+        return off ? deniedReply(id) : unset(id, f, ctx, claim);
+      case "font":
+        return off && fontChanges(f) ? deniedReply(id) : font(id, f, ctx, claim);
+      case "profile":
+        return off && f.spec !== void 0 ? deniedReply(id) : profile(id, f, ctx, claim);
+      default:
+        return errorReply(id, "badValue", `unknown op ${JSON.stringify(op.slice(0, 40))}`);
+    }
+  }
+  function get(id, f, ctx) {
+    if (f.key === void 0) return okReply(id, { values: CONTROL_KEYS.map((k) => info(ctx, { key: k })) });
+    if (typeof f.key !== "string") return errorReply(id, "badValue", "key must be a string");
+    const ref = lookupKey(f.key);
+    if (ref.ok) return okReply(id, { ...info(ctx, ref) });
+    const ro = readOnlyKey(f.key);
+    if (ro) return okReply(id, { ...readOnlyInfo(ctx, ro) });
+    return asReply(id, ref);
+  }
+  function changeable(key3) {
+    if (typeof key3 !== "string" || !key3) return fail2("badValue", "key must be a string");
+    const ro = readOnlyKey(key3);
+    if (ro) return fail2("notAllowed", `${key3} can be read but not changed from the terminal`);
+    const ref = lookupKey(key3);
+    return ref.ok ? { ok: true, ref } : ref;
+  }
+  function set(id, f, ctx, claim) {
+    const k = changeable(f.key);
+    if (!k.ok) return asReply(id, k);
+    if (!("value" in f)) return errorReply(id, "badValue", "set needs a value");
+    const persist = persistRequested(f, claim);
+    if (!persist.ok) return asReply(id, persist);
+    const name2 = k.ref.color !== void 0 ? `colors.${k.ref.color}` : k.ref.key.key;
+    if (persist.save) return persistChange(id, ctx, persist.save, [[name2, f.value]], [], () => ({ ...info(ctx, k.ref) }));
+    const r = ctx.changeOverrides([[name2, f.value]]);
+    if (!r.ok) return asReply(id, r);
+    return okReply(id, { ...info(ctx, k.ref) });
+  }
+  function unset(id, f, ctx, claim) {
+    const persist = persistRequested(f, claim);
+    if (!persist.ok) return asReply(id, persist);
+    if (f.all !== void 0 && f.all !== true && f.all !== false) return errorReply(id, "badValue", "all must be true or false");
+    if (f.all === true) {
+      if (f.key !== void 0) return errorReply(id, "badValue", "unset takes a key or all, not both");
+      if (persist.save) return errorReply(id, "badValue", "unset all is for this tab only: unset keys one by one to remove them from settings");
+      const removed = Object.keys(ctx.layers().overrides ?? {}).length;
+      ctx.clearOverrides();
+      return okReply(id, { all: true, removed });
+    }
+    const k = changeable(f.key);
+    if (!k.ok) return asReply(id, k);
+    const name2 = k.ref.color !== void 0 ? `colors.${k.ref.color}` : k.ref.key.key;
+    if (persist.save) return persistChange(id, ctx, persist.save, [], [name2], () => ({ ...info(ctx, k.ref) }));
+    const r = ctx.changeOverrides([], [name2]);
+    if (!r.ok) return asReply(id, r);
+    return okReply(id, { ...info(ctx, k.ref) });
+  }
+  function fontChanges(f) {
+    return f.family !== void 0 || f.size !== void 0 || f.step !== void 0 || f.persist !== void 0 || f.proof !== void 0;
+  }
+  function font(id, f, ctx, claim) {
+    const { family, size, step } = f;
+    if (family !== void 0 && typeof family !== "string") return errorReply(id, "badValue", "family must be a string");
+    if (size !== void 0 && (typeof size !== "number" || !Number.isFinite(size))) return errorReply(id, "badValue", "size must be a number");
+    const span = LIMITS.fontSize[1] - LIMITS.fontSize[0];
+    if (step !== void 0 && (typeof step !== "number" || !Number.isInteger(step) || Math.abs(step) > span)) return errorReply(id, "badValue", `step must be an integer from -${span} to ${span}`);
+    if (size !== void 0 && step !== void 0) return errorReply(id, "badValue", "font takes a size or a step, not both");
+    const persist = persistRequested(f, claim);
+    if (!persist.ok) return asReply(id, persist);
+    const sets = [];
+    if (family) sets.push(["font", family]);
+    else if (family === "" && size === void 0 && step === void 0) return errorReply(id, "badValue", "family is empty");
+    if (size !== void 0) sets.push(["size", size]);
+    else if (typeof step === "number" && step !== 0) {
+      sets.push(["size", Math.min(LIMITS.fontSize[1], Math.max(LIMITS.fontSize[0], ctx.config().fontSize + step))]);
+    }
+    const fields = () => {
+      const cfg = ctx.config();
+      return {
+        family: cfg.fontFamily,
+        size: cfg.fontSize,
+        familyLayer: layerFor(ctx, { key: CONTROL_KEYS[0] }),
+        sizeLayer: layerFor(ctx, { key: CONTROL_KEYS[1] })
+      };
+    };
+    if (persist.save) {
+      if (!sets.length) return errorReply(id, "badValue", "nothing to save: give a family, a size or a step");
+      return persistChange(id, ctx, persist.save, sets, [], fields);
+    }
+    if (sets.length) {
+      const r = ctx.changeOverrides(sets);
+      if (!r.ok) return asReply(id, r);
+    }
+    return okReply(id, fields());
+  }
+  var PROFILE_SETTING = "codeGty.settingsProfile";
+  function profile(id, f, ctx, claim) {
+    const persist = persistRequested(f, claim);
+    if (!persist.ok) return asReply(id, persist);
+    if (f.spec === void 0) {
+      if (persist.save) return errorReply(id, "badValue", "nothing to save: give a spec");
+      return okReply(id, { spec: ctx.activeProfile() ?? "", names: ctx.profileNames() });
+    }
+    if (typeof f.spec !== "string") return errorReply(id, "badValue", "spec must be a string");
+    const spec = f.spec;
+    const save = persist.save;
+    return ctx.switchProfile(spec).then(async (r) => {
+      if (!r.ok) return asReply(id, r);
+      const ignored = r.ignored.slice(0, MAX_IGNORED).map((n) => n.length > MAX_IGNORED_LENGTH ? `${n.slice(0, MAX_IGNORED_LENGTH)}\u2026` : n);
+      const fields = { spec, ignored, ...r.ignored.length > MAX_IGNORED ? { ignoredMore: r.ignored.length - MAX_IGNORED } : {} };
+      if (!save) return okReply(id, fields);
+      const refused = await refusal(id, save, ctx);
+      if (refused) return refused;
+      const saved = await ctx.saveSettings([{ key: PROFILE_SETTING, change: () => spec }], save.scope);
+      if (!saved.ok) return errorReply(id, saved.error, `applied to this tab; not saved: ${saved.message}`, { applied: "tab" });
+      ctx.followSavedProfile();
+      return okReply(id, { ...fields, saved: [PROFILE_SETTING], scope: saved.scope });
+    });
   }
 
   // src/core/session.ts
+  var ANNOTATION_MESSAGE_INTERVAL_MS = 1e3;
   var warnedFonts = /* @__PURE__ */ new Set();
   var encoder = new TextEncoder();
+  function sameProfile(a, b) {
+    return a === b || !!a && !!b && a.spec === b.spec && JSON.stringify(a.values) === JSON.stringify(b.values);
+  }
   function sanitize(s, max = 200) {
     return s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, max);
   }
@@ -7693,6 +9568,43 @@
     sawPrompt = false;
     cwd;
     renamed;
+    /** This tab's own setting changes, by full key (PLAN-osc1337-osc50-control §4.1). */
+    overrides = {};
+    /** This tab's settings profile. */
+    profile;
+    /** OSC 1337 SetUserVar: this tab's variables (at most MAX_USER_VARS, each up to MAX_USER_VAR_BYTES). */
+    userVars = /* @__PURE__ */ new Map();
+    /** OSC 1337 RemoteHost: where the shell says it runs, when it is not this machine file links are not opened here. */
+    remoteHost;
+    /** OSC 1337 RequestAttention: the tab is marked until it is focused. */
+    attention = false;
+    /** The semantic-prompt effects of bytes the host injected itself (SetMark) are not the program's. */
+    muteSemantic = false;
+    /** The profile the tab started with (`codeGty.settingsProfile` then): RIS goes back to it. */
+    startProfile;
+    /** Counts resets: a switch still being read when one happens is dropped. */
+    profileEpoch = 0;
+    /** Counts changes of the profile, so a re-resolution that was waiting for a file does not undo them. */
+    profileVersion = 0;
+    /** Switches wait for each other, so SetProfile sequences apply in the order they were sent. */
+    profileQueue = Promise.resolve();
+    /** The profile spec the host and the title were last told about. */
+    announcedProfile;
+    /** This session's `GTY_CTL_TOKEN` (§9.1): made with the session, kept in the checkpoint. */
+    ctlToken;
+    /** The challenges this tab has handed out for signed saves (§9.1). */
+    challenges = new ChallengeStore();
+    loggedHmac = false;
+    /**
+     * OSC 1337 AddAnnotation: this tab's annotations, as tracked references in
+     * the host engine (so a webview made later can be told where they are). Made
+     * with the engine, so they do not survive a reload or a claim: tracked
+     * references are not part of a snapshot or a checkpoint (§5.6).
+     */
+    annotations;
+    nextAnnotationId = 0;
+    /** When the last AddAnnotation message was shown (ms), to space them. */
+    lastAnnotationMessage = 0;
     platform;
     view;
     // ---- view wiring -------------------------------------------------------
@@ -7703,6 +9615,7 @@
       this.detachWebview();
       this.view = view;
       this.webviewReady = false;
+      if (this.tabColor !== void 0) this.platform.setTabColor(view, this.tabColor);
       this.updateTitle();
       this.disposables.push(
         view.onMessage((m) => void this.onMessage(m)),
@@ -7711,6 +9624,7 @@
             this.host.onSessionFocused(this);
             this.post({ type: "focus" });
             this.clearSeenStatus();
+            this.clearAttention();
           }
           if (!e.visible && !this.setting("retainContextWhenHidden", true)) {
             this.webviewReady = false;
@@ -7720,11 +9634,15 @@
         view.onDispose(() => void this.onPanelDisposed())
       );
     }
-    setting(key2, fallback) {
-      return this.platform.setting(key2, fallback);
+    setting(key3, fallback) {
+      return this.platform.setting(key3, fallback);
+    }
+    /** The tab title without the progress badge. */
+    get baseTitle() {
+      return this.renamed || this.tabTitle || this.sequenceTitle || this.busy && this.processName || `Ghostty ${this.number}`;
     }
     get title() {
-      const base = this.renamed || this.tabTitle || this.sequenceTitle || this.busy && this.processName || `Ghostty ${this.number}`;
+      const base = (this.attention ? "\u25CF " : "") + this.baseTitle;
       const p = this.progress;
       if (!p || p.state === "remove") return base;
       const badge = p.state === "error" ? "\u2715" : p.state === "pause" ? "\u23F8" : p.percent >= 0 ? `${p.percent}%` : "\u2026";
@@ -7752,12 +9670,17 @@
       if (!this.webviewReady && msg.type !== "init") return;
       this.view.post(msg);
     }
+    /** The page config for this tab: settings, then its profile, then its overrides. */
+    config() {
+      return this.platform.webviewConfig({ overrides: this.overrides, profile: this.profile?.values });
+    }
     pushConfig() {
-      this.post({ type: "config", config: this.platform.webviewConfig() });
+      const config2 = this.config();
+      this.post({ type: "config", config: config2 });
       const e = this.engine;
       if (!e) return;
       e.setClipboardPolicy(this.clipboardPolicy());
-      e.setScrollback(this.platform.webviewConfig().scrollback);
+      e.setScrollback(config2.scrollback);
       e.setImages(this.setting("images", true));
       e.setReplyStrings(this.xtversion(), this.setting("answerback", ""));
     }
@@ -7781,6 +9704,7 @@
       }
       this.post({ type: "attach", snapshot, cols: this.cols, rows: this.rows });
       this.attached = true;
+      this.resendAnnotations();
     }
     // ---- webview -> host ---------------------------------------------------
     async onMessage(raw) {
@@ -7800,15 +9724,15 @@
         case "ready": {
           const recreated = this.spawned;
           this.webviewReady = true;
-          this.post({ type: "init", config: this.platform.webviewConfig(), restored: this.restored && !recreated });
+          this.post({ type: "init", config: this.config(), restored: this.restored && !recreated });
           this.persist();
           if (this.engine) this.attachWebview();
           if (this.view.active) this.post({ type: "focus" });
           break;
         }
         case "resize":
-          this.engine?.setMetrics({ cellWidth: msg.cellWidth, cellHeight: msg.cellHeight });
-          this.metrics = { cellWidth: msg.cellWidth, cellHeight: msg.cellHeight };
+          this.metrics = { cellWidth: msg.cellWidth, cellHeight: msg.cellHeight, dpr: msg.dpr ?? 1 };
+          this.engine?.setMetrics(this.metrics);
           await this.onResize(msg.cols, msg.rows);
           break;
         case "input":
@@ -7831,6 +9755,10 @@
           await this.paste(msg.text ?? await this.platform.clipboard.readText());
           break;
         case "openLink":
+          if (msg.kind === "file" && this.remoteHost && !isLocalHost(this.remoteHost.host, this.platform.hostname?.())) {
+            this.host.log.info(`Session ${this.number}: not opening ${JSON.stringify(msg.text)} here: the shell is on ${this.remoteHost.host}`);
+            break;
+          }
           await this.platform.openLink(msg.kind, msg.text, this.cwd);
           break;
         case "bell":
@@ -7839,6 +9767,7 @@
           if (msg.focused) {
             this.host.onSessionFocused(this);
             this.clearSeenStatus();
+            this.clearAttention();
           }
           break;
         case "theme":
@@ -7860,17 +9789,17 @@
       }
     }
     /** The page could draw none of the configured fonts and uses a generic one. */
-    warnFontMissing(fontFamily) {
-      if (warnedFonts.has(fontFamily)) return;
-      warnedFonts.add(fontFamily);
+    warnFontMissing(fontFamily2) {
+      if (warnedFonts.has(fontFamily2)) return;
+      warnedFonts.add(fontFamily2);
       const bundled = BUNDLED_FAMILIES.map((f) => `'${f}'`).join(" and ");
       void this.platform.showMessage(
         "warning",
-        `None of the terminal's fonts (${fontFamily}) is available where the terminal is shown, so it uses a generic monospace font. In a browser (code-server, or gty's browser mode), only fonts installed on the machine running the browser can be used, and some browsers hide fonts you installed yourself. The bundled fonts, ${bundled}, work everywhere: set codeGty.fontFamily to one of them.`,
+        `None of the terminal's fonts (${fontFamily2}) is available where the terminal is shown, so it uses a generic monospace font. In a browser (code-server, or gty's browser mode), only fonts installed on the machine running the browser can be used, and some browsers hide fonts you installed yourself. The bundled fonts, ${bundled}, work everywhere: set codeGty.fontFamily to one of them.`,
         {}
       );
     }
-    metrics = { cellWidth: 9, cellHeight: 18 };
+    metrics = { cellWidth: 9, cellHeight: 18, dpr: 1 };
     /** The text area in pixels, as programs read it from the PTY (TIOCGWINSZ). */
     pixels(cols = this.cols, rows = this.rows) {
       const px = (n) => Math.min(65535, Math.max(0, Math.round(n)));
@@ -7932,6 +9861,10 @@
       }
       this.sidecarClient = client;
       this.sessionId = id;
+      const hadSettings = this.restoreSettings(got.meta);
+      this.restoreSession1337(got.meta);
+      const token = got.meta?.ctlToken;
+      this.ctlToken = typeof token === "string" && TOKEN_PATTERN.test(token) ? token : void 0;
       try {
         this.engine = this.createEngine(got.cols, got.rows, got.exact ? got.data : void 0);
       } catch (e) {
@@ -7950,7 +9883,9 @@
       this.spawned = true;
       this.resolvePid();
       this.host.log.info(`Session ${id}: reattached (${got.exact ? "exact snapshot" : "recent output only"}${got.exited ? ", exited" : ""})`);
+      this.announceProfile();
       this.updateTitle();
+      if (hadSettings) this.pushConfig();
       if (this.webviewReady) this.attachWebview();
       this.persist();
       const want = this.pendingResize ?? { cols, rows };
@@ -7990,7 +9925,19 @@
         return;
       }
       try {
-        const meta = { title: this.title, cwd: this.cwd, name: this.renamed, scrollback: this.platform.webviewConfig().scrollback, workspace: this.platform.workspaceName };
+        const meta = {
+          title: this.title,
+          cwd: this.cwd,
+          name: this.renamed,
+          scrollback: this.config().scrollback,
+          workspace: this.platform.workspaceName,
+          overrides: Object.keys(this.overrides).length ? this.overrides : void 0,
+          remoteHost: this.remoteHost,
+          userVars: this.userVars.size ? Object.fromEntries(this.userVars) : void 0,
+          profile: this.profile,
+          startProfile: this.startProfile,
+          ctlToken: this.ctlToken
+        };
         this.sidecarClient.checkpoint(this.sessionId, this.consumed, meta, e.snapshot());
         this.lastCheckpoint = Date.now();
       } catch (err) {
@@ -8018,7 +9965,7 @@
       return v === "off" || v === "readWrite" ? v : "write";
     }
     createEngine(cols, rows, restore) {
-      const cfg = this.platform.webviewConfig();
+      const cfg = this.config();
       this.vt = loadVtSync(this.host.vtModule(), { log: (l) => this.host.log.info(`[vt ${this.number}] ${l}`) });
       const opts = {
         cols,
@@ -8033,6 +9980,8 @@
         images: cfg.images,
         restore
       };
+      this.annotations?.dispose();
+      this.annotations = trackedRefsSupported(this.vt) ? new AnnotationSet() : void 0;
       const engine = new HostEngine(this.vt, opts, {
         writePty: (d) => {
           if (this.spawned && !this.exited) this.sidecarClient?.input(this.sessionId, d);
@@ -8068,15 +10017,31 @@
         focusTerminal: () => this.view.reveal(),
         progress: (state2, pct) => this.onProgress(state2, pct),
         programStatus: (r) => this.onProgramStatus(r),
-        semanticPrompt: (ev) => this.onSemanticPrompt(ev),
+        semanticPrompt: (ev) => {
+          if (!this.muteSemantic) this.onSemanticPrompt(ev);
+        },
+        log: (m) => this.host.log.warn(`Session ${this.number}: ${m}`),
         reset: () => {
           this.sequenceTitle = void 0;
           this.tabTitle = void 0;
           this.status.clear();
           this.host.onStatusChanged(this);
           this.updateTitle();
+          this.resetSettings();
         },
         unknownSequence: (seq) => this.host.onSequence(this, seq),
+        control: (cmd) => this.control(cmd),
+        downloads: () => consentMode(this.setting("downloads", "ask")) !== "off" && !!this.platform.saveFile,
+        download: (file) => this.offerDownload(file.name, file.data),
+        variable: (name2) => this.variable(name2),
+        features: () => {
+          const f = featureFlags((k, d) => this.setting(k, d));
+          return { notifications: f.notifications, progress: f.progress };
+        },
+        font: () => {
+          const c = this.config();
+          return { family: c.fontFamily, size: c.fontSize };
+        },
         colorScheme: () => this.platform.colorScheme(),
         error: (e) => this.host.log.error(`[engine ${this.number}] ${e.stack ?? e}`)
       });
@@ -8088,7 +10053,9 @@
       let plan;
       try {
         client = await this.host.sidecar();
-        plan = this.host.planLaunch(this.cwd, this.options);
+        this.ctlToken = this.makeToken();
+        plan = this.host.planLaunch(this.cwd, this.options, { token: this.ctlToken });
+        await this.startSettingsProfile();
         this.engine = this.createEngine(cols, rows);
       } catch (e) {
         this.failed(`Could not start the terminal: ${e.message}`);
@@ -8098,6 +10065,10 @@
       this.rows = rows;
       this.engine.setMetrics(this.metrics);
       this.engine.resize(cols, rows, this.metrics);
+      if (this.profile) {
+        this.pushConfig();
+        this.announceProfile();
+      }
       this.sidecarClient = client;
       this.sessionId = client.allocateId();
       this.cwd = plan.cwd;
@@ -8125,6 +10096,15 @@
         const r = this.pendingResize;
         this.pendingResize = void 0;
         await this.onResize(r.cols, r.rows);
+      }
+    }
+    /** A new session's token; none (so no token-signed saves) if there is no secure randomness. */
+    makeToken() {
+      try {
+        return newToken();
+      } catch (e) {
+        this.host.log.warn(`Session ${this.number}: no GTY_CTL_TOKEN: ${e.message}`);
+        return void 0;
       }
     }
     failed(message) {
@@ -8189,9 +10169,9 @@
       this.host.log.error(`Session ${this.sessionId}: ${message}`);
       if (!this.spawned || /stopped/.test(message)) this.notice(message);
     }
-    onProcessInfo(info) {
-      this.processName = info.name ?? void 0;
-      if (info.busy !== null) this.busy = info.busy;
+    onProcessInfo(info2) {
+      this.processName = info2.name ?? void 0;
+      if (info2.busy !== null) this.busy = info2.busy;
       this.updateTitle();
       for (const w of this.processWaiters.splice(0)) w();
     }
@@ -8317,6 +10297,744 @@
       if (!e || !this.spawned || this.exited) return;
       if (e.term.getMode(Modes.REPORT_COLOR_SCHEME)) this.sidecarClient?.input(this.sessionId, `\x1B[?997;${dark ? 1 : 2}n`);
     }
+    // ---- OSC 1337 / OSC 50 (PLAN-osc1337-osc50-control §5) -----------------
+    /**
+     * OSC 1337 ReportVariable (§5.1), for a name without `session.`; the
+     * engine answers `columns` and `rows` itself. Names that are not known
+     * (yet) get an empty value. Never the environment or files (§9).
+     */
+    variable(name2) {
+      switch (name2) {
+        case "name":
+          return this.baseTitle;
+        case "path":
+          return this.cwd;
+        case "profileName":
+          return this.profile?.spec;
+        case "termid":
+          return this.sessionId ? String(this.sessionId) : void 0;
+        case "hostname":
+          return this.remoteHost?.host;
+        case "username":
+          return this.remoteHost?.user;
+        default:
+          return name2.startsWith("user.") ? this.userVars.get(name2.slice("user.".length)) : void 0;
+      }
+    }
+    /**
+     * The commands the engine hands over (§5.2–§5.7). Step 3 acts on the ones
+     * that change how the tab looks; the rest are consumed with no effect until
+     * their step.
+     */
+    control(cmd) {
+      if (cmd.kind === "osc50") {
+        if (this.mayChangeTab("OSC 50")) this.osc50(cmd.command);
+        return;
+      }
+      switch (cmd.key) {
+        case "CursorShape":
+          if (this.mayChangeTab(cmd.key)) this.cursorShape(parseCursorShape(cmd.value));
+          break;
+        case "SetColors":
+          if (this.mayChangeTab(cmd.key)) this.setColors(cmd.value);
+          break;
+        case "HighlightCursorLine": {
+          if (!this.mayChangeTab(cmd.key)) break;
+          const on = /^(yes|true|1)$/i.test(cmd.value ?? "") ? true : /^(no|false|0)$/i.test(cmd.value ?? "") ? false : void 0;
+          if (on !== void 0) this.applyOverrides([["highlightCursorLine", on]]);
+          break;
+        }
+        case "ClearScrollback":
+          if (this.mayChangeTab(cmd.key)) this.engine?.injectNow(CLEAR_SCROLLBACK);
+          break;
+        case "SetProfile":
+          if (cmd.value !== void 0 && this.mayChangeTab(cmd.key)) void this.setProfileFromSequence(cmd.value);
+          break;
+        case "Gty.Ctl":
+          return this.ctl(cmd.value, cmd.terminator);
+        case "RemoteHost":
+          this.setRemoteHost(cmd.value);
+          break;
+        case "SetUserVar":
+          this.setUserVar(cmd.value);
+          break;
+        case "SetMark":
+          this.setMark();
+          break;
+        case "Notification": {
+          const n = parseNotification(cmd.value);
+          if (n) this.notify([n.title, n.subtitle].filter(Boolean).join(" - "), n.message);
+          break;
+        }
+        case "RequestAttention": {
+          const a = parseAttention(cmd.value);
+          if (a) this.requestAttention(a);
+          break;
+        }
+        case "OpenURL":
+          this.offerOpenUrl(cmd.value);
+          break;
+        case "AddAnnotation":
+        case "AddHiddenAnnotation":
+          this.addAnnotation(cmd.value, cmd.key === "AddHiddenAnnotation");
+          break;
+        default:
+          break;
+      }
+    }
+    // ---- downloads and OpenURL (§5.5) ----------------------------------------
+    // They have their own settings, `codeGty.downloads` and `codeGty.openUrl`
+    // (`ask` or `off`), and are not governed by `codeGty.programSettings`: that
+    // one is about a program changing the terminal's settings, and these never
+    // change one; they only ask the user, who decides.
+    /** A prompt is open: more are dropped until it is answered, so output cannot pile up messages or files in memory. */
+    consentPending = false;
+    offerDownload(name2, data) {
+      if (consentMode(this.setting("downloads", "ask")) === "off" || !this.platform.saveFile) return;
+      if (this.consentPending) {
+        this.host.log.info(`Session ${this.number}: file offer ignored: another request is waiting for an answer`);
+        return;
+      }
+      const fileName = downloadFileName(name2);
+      this.consentPending = true;
+      void this.platform.showMessage("info", `${this.title}: a program offers the file "${fileName}" (${formatSize(data.length)}).`, {}, { title: "Save\u2026" }).then(async (choice) => {
+        if (!choice) return;
+        try {
+          const where = await this.platform.saveFile(fileName, data);
+          if (where) void this.platform.showMessage("info", `Saved "${fileName}" to ${where}.`, {});
+        } catch (e) {
+          void this.platform.showMessage("warning", `Could not save "${fileName}": ${e.message}`, {});
+        }
+      }).finally(() => {
+        this.consentPending = false;
+      });
+    }
+    offerOpenUrl(value) {
+      if (consentMode(this.setting("openUrl", "ask")) === "off") return;
+      const url = parseOpenUrl(value);
+      if (!url) {
+        this.host.log.info(`Session ${this.number}: OpenURL ignored: not an http(s) URL`);
+        return;
+      }
+      if (this.consentPending) {
+        this.host.log.info(`Session ${this.number}: OpenURL ignored: another request is waiting for an answer`);
+        return;
+      }
+      this.consentPending = true;
+      void this.platform.showMessage("info", `${this.title}: a program asks to open ${url}`, {}, { title: "Open" }).then((choice) => choice ? this.platform.openLink("url", url, this.cwd) : void 0).catch((e) => this.host.log.warn(`Session ${this.number}: could not open ${url}: ${e.message}`)).finally(() => {
+        this.consentPending = false;
+      });
+    }
+    // ---- codeGty.programSettings (§9) --------------------------------------
+    /** `codeGty.programSettings`: `save` and `tab` let programs change the tab (saving is step 7); `off` refuses it. */
+    programSettings() {
+      const v = this.setting("programSettings", "save");
+      return v === "tab" || v === "off" ? v : "save";
+    }
+    refused = /* @__PURE__ */ new Set();
+    /**
+     * Whether a sequence may change how this tab looks (§5.2, OSC 50, SetProfile).
+     * With `codeGty.programSettings` off it may not; that is logged once per
+     * kind of sequence, so output full of them cannot fill the log.
+     */
+    mayChangeTab(what) {
+      if (this.programSettings() !== "off") return true;
+      if (!this.refused.has(what)) {
+        this.refused.add(what);
+        this.host.log.info(`Session ${this.number}: ${what} ignored: codeGty.programSettings is "off"`);
+      }
+      return false;
+    }
+    // ---- the control channel (§7) ------------------------------------------
+    /**
+     * `OSC 1337 ; Gty.Ctl=<base64 JSON>`: every request with a readable id gets
+     * a reply, written with the request's terminator. A request with no
+     * readable id gets none (D-6a-1). Resolves when the reply is written (a
+     * `profile` request may read a file); the engine holds the stream until
+     * then, so the reply still comes before a DA1 that follows.
+     */
+    ctl(value, terminator) {
+      const reply = (r) => this.engine?.replyOsc(`1337;Gty.Ctl=${encodeCtlReply(r)}`, terminator);
+      const d = decodeCtlRequest(value);
+      if (!d.ok) {
+        this.host.log.info(`Session ${this.number}: Gty.Ctl ${d.id === void 0 ? "ignored" : "refused"}: ${d.message}`);
+        if (d.id !== void 0) reply(errorReply(d.id, "badValue", d.message));
+        return;
+      }
+      const failed = (e) => {
+        this.host.log.error(`Session ${this.number}: Gty.Ctl ${sanitize(d.request.op, 40)}: ${e.message}`);
+        reply(errorReply(d.request.id, "badValue", "the request failed inside the terminal"));
+      };
+      try {
+        const r = handleCtl(d.request, this.ctlContext());
+        if (r instanceof Promise) return r.then(reply, failed);
+        reply(r);
+      } catch (e) {
+        failed(e);
+      }
+    }
+    ctlContext() {
+      return {
+        info: { version: this.host.extensionVersion, ui: this.platform.ui ?? "vscode", os: this.platform.os },
+        programSettings: () => this.programSettings(),
+        config: () => this.config(),
+        layers: () => ({ overrides: this.settingsOverrides, profile: this.profile?.values }),
+        inspect: (key3) => this.platform.inspectSetting ? this.platform.inspectSetting(key3) : "user",
+        readSetting: (name2, fallback) => this.setting(name2, fallback),
+        changeOverrides: (sets, unsets) => this.changeOverrides(sets, unsets),
+        clearOverrides: () => this.clearOverrides(),
+        switchProfile: (spec) => this.switchProfile(spec),
+        activeProfile: () => this.profile?.spec,
+        profileNames: () => {
+          const all = this.setting("settingsProfiles", {});
+          return isPlainObject(all) ? Object.keys(all).filter((n) => n && isPlainObject(all[n])).slice(0, 500) : [];
+        },
+        checkOverrides: (sets, unsets) => {
+          const r = this.overridesWith(sets, unsets);
+          return r.ok ? { ok: true } : r;
+        },
+        issueChallenge: () => this.challenges.issue(),
+        takeChallenge: (c) => this.challenges.take(c),
+        verifyMac: (kind, message, mac) => this.verifyMac(kind, message, mac),
+        saveSettings: (changes, scope) => this.saveSettings(changes, scope),
+        followSavedProfile: () => {
+          this.startProfile = this.profile;
+          this.scheduleCheckpoint();
+        }
+      };
+    }
+    // ---- signed saves (§9.1) ------------------------------------------------
+    /** A MAC from the CLI: token ones are checked here, local ones on the host's machine, which holds the secret. */
+    async verifyMac(kind, message, mac) {
+      if (kind === "local") {
+        const v = this.platform.verifyLocalMac ? await this.platform.verifyLocalMac(message, mac) : void 0;
+        return v === void 0 ? "noLocalSecret" : v ? "ok" : "wrongMac";
+      }
+      if (!this.ctlToken) return "noToken";
+      if (!this.loggedHmac) {
+        this.loggedHmac = true;
+        this.host.log.info(`Session ${this.number}: token MACs are checked with ${hmacImplementation() === "webcrypto" ? "Web Crypto" : "the terminal's own HMAC-SHA256 (no Web Crypto here)"}`);
+      }
+      return await macMatches(new TextEncoder().encode(this.ctlToken), message, mac) ? "ok" : "wrongMac";
+    }
+    /** Saves settings through the host (VS Code's settings, or settings.json), one key at a time. */
+    async saveSettings(changes, scope) {
+      const update = this.platform.updateSetting;
+      if (!update) return { ok: false, error: "noPersist", message: "this terminal cannot save settings" };
+      let last = { ok: false, error: "noPersist", message: "nothing to save" };
+      for (const c of changes) {
+        try {
+          last = await update.call(this.platform, c.key, c.change, scope);
+        } catch (e) {
+          last = { ok: false, error: "badSettingsFile", message: sanitize(e.message) };
+        }
+        if (!last.ok) return last;
+      }
+      if (last.ok) this.host.log.info(`Session ${this.number}: saved ${changes.map((c) => c.key).join(", ")} to the ${last.scope === "file" ? "settings file" : `${last.scope} settings`}`);
+      return last;
+    }
+    // ---- session information (§5.3) -----------------------------------------
+    setRemoteHost(value) {
+      const r = parseRemoteHost(value);
+      if (r === void 0) return;
+      this.remoteHost = r === "clear" ? void 0 : r;
+      this.scheduleCheckpoint();
+    }
+    setUserVar(value) {
+      const v = parseUserVar(value);
+      if (v.kind === "invalid") return;
+      if (v.kind === "tooLarge") {
+        this.host.log.warn(`Session ${this.number}: SetUserVar ${JSON.stringify(v.name)} refused: ${v.bytes} bytes is over ${MAX_USER_VAR_BYTES}`);
+        return;
+      }
+      if (!this.userVars.has(v.name) && this.userVars.size >= MAX_USER_VARS) {
+        this.host.log.warn(`Session ${this.number}: SetUserVar ${JSON.stringify(v.name)} refused: ${MAX_USER_VARS} variables already`);
+        return;
+      }
+      const changed = this.userVars.get(v.name) !== v.value;
+      this.userVars.set(v.name, v.value);
+      if (!changed) return;
+      this.scheduleCheckpoint();
+      try {
+        this.host.onUserVar?.(this, v.name, v.value);
+      } catch (e) {
+        this.host.log.error(`Session ${this.number}: onUserVar: ${e.message}`);
+      }
+    }
+    /** This tab's user variables (a copy). */
+    get userVariables() {
+      return Object.fromEntries(this.userVars);
+    }
+    /** Where the shell says it runs (RemoteHost), if it said. */
+    get remote() {
+      return this.remoteHost && { ...this.remoteHost };
+    }
+    /** Takes RemoteHost and the user variables back from a checkpoint (checked again). */
+    restoreSession1337(meta) {
+      this.remoteHost = void 0;
+      this.userVars = /* @__PURE__ */ new Map();
+      const rh = meta?.remoteHost;
+      if (rh && typeof rh.host === "string") {
+        const r = parseRemoteHost(`${typeof rh.user === "string" && rh.user ? `${rh.user}@` : ""}${rh.host}`);
+        if (r && r !== "clear") this.remoteHost = r;
+      }
+      const uv = meta?.userVars;
+      if (uv && typeof uv === "object" && !Array.isArray(uv)) {
+        for (const [k, v] of Object.entries(uv)) {
+          if (this.userVars.size >= MAX_USER_VARS) break;
+          if (typeof v !== "string" || k.length > 128 || /[\u0000-\u001f\u007f]/.test(k) || new TextEncoder().encode(v).length > MAX_USER_VAR_BYTES) continue;
+          this.userVars.set(k, v);
+        }
+      }
+    }
+    /**
+     * SetMark: the cursor's line joins Scroll to Previous/Next Command, as a
+     * prompt-style mark (OSC 133;A). Command navigation reads only OSC 133 row
+     * flags, so this is the §14.6 fallback; libghostty-vt's tracked references
+     * are not used. The bytes reach both engines at this point of the stream;
+     * the semantic-prompt event they cause is not the program's. Only A is
+     * written: a following C (command output) would clear the row's mark.
+     * In the middle of a line the cursor goes to column 0 for the mark and
+     * back (A would otherwise start a new line).
+     * What follows counts as prompt text until the program's next 133;C or
+     * 133;A. Not on the alternate screen (it has no scrollback to navigate).
+     */
+    setMark() {
+      const e = this.engine;
+      if (!e || e.term.altScreen) return;
+      const x = e.term.cursorX;
+      const inLine = x > 0 && x < e.term.cols - 1;
+      this.muteSemantic = true;
+      try {
+        e.injectNow(inLine ? `\r\x1B]133;A\x1B\\\x1B[${x + 1}G` : "\x1B]133;A\x1B\\");
+      } finally {
+        this.muteSemantic = false;
+      }
+    }
+    // ---- annotations (§5.6) ----------------------------------------------------
+    // What happens to one, decided here (PLAN §14.7, step 9):
+    //  - scrolling into history, a resize (reflow) and scrollback it is in being
+    //    cut: it follows its text, and is dropped when its row is trimmed or
+    //    erased (RIS, `CSI 3 J` for a row in history). Erasing the cells with
+    //    `CSI 2 J` or `CSI K` leaves it: it marks whatever is printed there next.
+    //  - RIS: all are dropped (libghostty-vt empties every tracked reference).
+    //  - the alternate screen: none is made there, and the page draws none while
+    //    it shows (tracked references mean nothing there).
+    //  - a window reload or a claim: lost. Tracked references are in neither the
+    //    snapshot nor the checkpoint. A webview made for a running session (a
+    //    hidden tab without retainContextWhenHidden) gets them again.
+    /**
+     * AddAnnotation and AddHiddenAnnotation: marks the run of cells and keeps the
+     * note for the page to show when the pointer is over it. AddAnnotation also
+     * shows the message once. Nothing is made for a note with no text, a place
+     * outside the screen, or on the alternate screen.
+     */
+    addAnnotation(value, hidden) {
+      const e = this.engine;
+      const set3 = this.annotations;
+      if (!e || !set3 || e.term.altScreen) return;
+      const req = parseAnnotation(value);
+      if (!req) return;
+      const term2 = e.term;
+      const cols = term2.cols;
+      const rows = term2.rows;
+      let col;
+      let row;
+      if (req.x !== void 0 && req.y !== void 0) {
+        col = req.x - 1;
+        row = req.y - 1;
+        if (col >= cols || row >= rows) return;
+      } else {
+        col = Math.min(term2.cursorX, cols - 1);
+        row = Math.min(term2.cursorY, rows - 1);
+      }
+      const length = Math.min(MAX_ANNOTATION_CELLS, req.length ?? cols - col);
+      const ref = TrackedRef.track(term2, "active", { x: col, y: row });
+      if (!ref) return;
+      const id = ++this.nextAnnotationId;
+      const remove2 = [...set3.prune(), ...set3.add(ref, { id, col, length, text: req.text, hidden })];
+      this.postAnnotations({ type: "annotations", add: [{ id, fromBottom: rows - 1 - row, col, length, text: req.text, hidden }], ...remove2.length ? { remove: remove2 } : {} });
+      if (!hidden) this.showAnnotationMessage(req.text);
+    }
+    /** To the page's mirror, if it has one: ordered with the output, so it means the same row there. */
+    postAnnotations(msg) {
+      if (this.webviewReady && this.attached) this.view.post(msg);
+    }
+    /** A new mirror starts without annotations: tells it where the ones the host engine has are now. */
+    resendAnnotations() {
+      const e = this.engine;
+      const set3 = this.annotations;
+      if (!e || !set3 || e.term.altScreen) return;
+      set3.prune();
+      const total = e.term.scrollbar.total;
+      const add = set3.placed().map((a) => ({ id: a.id, fromBottom: total - 1 - a.y, col: a.col, length: a.length, text: a.text, hidden: a.hidden }));
+      if (add.length) this.post({ type: "annotations", add });
+    }
+    /**
+     * The message of AddAnnotation, as the tab's notices are shown, unless
+     * notifications are off. At most one a second, so a program cannot fill the
+     * window with them.
+     */
+    showAnnotationMessage(text) {
+      if (this.setting("notifications", "unfocused") === "off") return;
+      const now = Date.now();
+      if (now - this.lastAnnotationMessage < ANNOTATION_MESSAGE_INTERVAL_MS) return;
+      this.lastAnnotationMessage = now;
+      void this.platform.showMessage("info", `${this.title}: ${text}`, {});
+    }
+    // ---- attention (§5.4) --------------------------------------------------
+    /**
+     * RequestAttention. `yes` and `once` mark the tab until it is focused (or
+     * `no`), and ask the window for attention: critical for `yes`,
+     * informational for `once` and `fireworks`. Nothing happens when the tab
+     * is already in front with the window focused. VS Code has no API to flash
+     * the window, so there a message is shown as `codeGty.notifications` allows.
+     */
+    requestAttention(a) {
+      if (a === "no") {
+        this.clearAttention(true);
+        return;
+      }
+      if (this.view.active && this.platform.windowFocused()) return;
+      if (!this.attention) {
+        this.attention = true;
+        this.updateTitle();
+        if (this.wantsNotification()) {
+          void this.platform.showMessage("info", `${this.title}: needs your attention`, {}, { title: "Show Terminal" }).then((c) => {
+            if (c) this.view.reveal();
+          });
+        }
+      }
+      this.platform.requestAttention?.(a === "yes" ? "critical" : "informational");
+    }
+    /** The tab was focused, or RequestAttention=no. */
+    clearAttention(explicit = false) {
+      if (!this.attention) {
+        if (explicit) this.platform.requestAttention?.("none");
+        return;
+      }
+      this.attention = false;
+      this.updateTitle();
+      this.platform.requestAttention?.("none");
+    }
+    // ---- how the tab looks (§5.2, §5.7) ------------------------------------
+    /** The cursor as the engine has it now: the shape (hollow counts as a block) and whether it blinks. */
+    currentCursor() {
+      const e = this.engine;
+      if (!e) return { shape: "block", blinking: false };
+      const rs = new RenderState(e.vt);
+      try {
+        rs.update(e.term);
+        const c = rs.cursor();
+        return { shape: c.style === "hollow" ? "block" : c.style, blinking: c.blinking };
+      } finally {
+        rs.dispose();
+      }
+    }
+    /** `CursorShape`: DECSCUSR, blinking when `cursorBlinking` is on. */
+    cursorShape(shape) {
+      if (shape) this.engine?.injectNow(decscusr(shape, this.config().cursorBlink));
+    }
+    currentPalette() {
+      return this.engine?.term.palette() ?? [];
+    }
+    /** Sets overrides together: all are checked first, and nothing changes if one is refused. */
+    changeOverrides(pairs, unset2 = []) {
+      const r = this.overridesWith(pairs, unset2);
+      if (!r.ok) return r;
+      this.overrides = r.overrides;
+      this.settingsChanged();
+      return { ok: true };
+    }
+    /** The overrides after these changes (a new object), or why not; nothing changes. */
+    overridesWith(pairs, unset2 = []) {
+      let next = this.overrides;
+      for (const [name2, value] of pairs) {
+        const r = setOverride(next, name2, value);
+        if (!r.ok) return r;
+        next = r.overrides;
+      }
+      for (const name2 of unset2) {
+        const r = unsetOverride(next, name2);
+        if (!r.ok) return r;
+        next = r.overrides;
+      }
+      return { ok: true, overrides: next };
+    }
+    /** The same for sequences: a refusal is only logged. */
+    applyOverrides(pairs, unset2 = []) {
+      const r = this.changeOverrides(pairs, unset2);
+      if (!r.ok) this.host.log.warn(`Session ${this.number}: ${r.message}`);
+      return r.ok;
+    }
+    /** `SetColors=<key>=<value>`. */
+    setColors(value) {
+      const sc = parseSetColors(value);
+      const e = this.engine;
+      if (!sc || !e) return;
+      const rgb2 = (c) => resolveColor(c, this.currentPalette());
+      switch (sc.kind) {
+        case "dynamic": {
+          const c = rgb2(sc.color);
+          if (c !== void 0) e.injectNow(dynamicColor(sc.code, c));
+          break;
+        }
+        case "palette": {
+          const c = rgb2(sc.color);
+          if (c !== void 0) e.injectNow(paletteColor(sc.index, c));
+          break;
+        }
+        case "override": {
+          const c = rgb2(sc.color);
+          if (c !== void 0) this.applyOverrides([[`colors.${sc.name}`, hexColor(c)]]);
+          break;
+        }
+        case "preset":
+          this.applyPreset(sc.name);
+          break;
+        case "tab": {
+          const c = sc.color ? rgb2(sc.color) : void 0;
+          if (!sc.color || c !== void 0) this.setTabColor(c === void 0 ? void 0 : hexColor(c));
+          break;
+        }
+        case "ignored":
+          break;
+      }
+    }
+    /**
+     * `SetColors=preset=<name>`: the colours of `codeGty.settingsProfiles[<name>]`,
+     * as this tab's overrides, colour by colour. Only a name in the setting is
+     * looked up (never a file); an unknown name does nothing.
+     */
+    applyPreset(name2) {
+      const profiles = this.setting("settingsProfiles", {});
+      if (typeof profiles !== "object" || profiles === null || !Object.prototype.hasOwnProperty.call(profiles, name2)) return;
+      const colors2 = profileValues(profiles[name2]).values["codeGty.colors"];
+      if (typeof colors2 !== "object" || colors2 === null) return;
+      this.applyOverrides(Object.entries(colors2).map(([k, v]) => [`colors.${k}`, v]));
+    }
+    tabColor;
+    /** The tab's colour dot (VS Code); not kept in the checkpoint. */
+    setTabColor(color) {
+      this.tabColor = color;
+      this.platform.setTabColor(this.view, color);
+    }
+    /** OSC 50: the font (xterm) and the cursor (Konsole). The query is answered by the engine. */
+    osc50(cmd) {
+      switch (cmd.kind) {
+        case "font":
+          this.applyOverrides([...cmd.family ? [["font", cmd.family]] : [], ...cmd.size !== void 0 ? [["size", cmd.size]] : []]);
+          break;
+        case "step": {
+          const size = Math.min(LIMITS.fontSize[1], Math.max(LIMITS.fontSize[0], this.config().fontSize + cmd.delta));
+          this.applyOverrides([["size", size]]);
+          break;
+        }
+        case "default":
+          this.applyOverrides([], ["font", "size"]);
+          break;
+        case "entry": {
+          const family = BUNDLED_FAMILIES[cmd.index - 1];
+          if (family) this.applyOverrides([["font", `'${family}', monospace`]]);
+          break;
+        }
+        case "konsole":
+          for (const { key: key3, value } of cmd.settings) this.konsole(key3, value);
+          break;
+        case "invalid":
+          break;
+      }
+    }
+    konsoleCursorColor;
+    konsole(key3, value) {
+      const e = this.engine;
+      if (!e) return;
+      switch (key3) {
+        case "CursorShape":
+          this.cursorShape(parseCursorShape(value));
+          break;
+        case "BlinkingCursorEnabled":
+          if (value === "0" || value === "1") e.injectNow(decscusr(this.currentCursor().shape, value === "1"));
+          break;
+        case "CustomCursorColor": {
+          const c = parseColorValue(value);
+          if (!c || !("rgb" in c)) return;
+          this.konsoleCursorColor = c.rgb;
+          e.injectNow(dynamicColor(12, c.rgb));
+          break;
+        }
+        case "UseCustomCursorColor":
+          if (value === "0") e.injectNow(RESET_CURSOR_COLOR);
+          else if (value === "1" && this.konsoleCursorColor !== void 0) e.injectNow(dynamicColor(12, this.konsoleCursorColor));
+          break;
+        default:
+          break;
+      }
+    }
+    // ---- settings layers (PLAN-osc1337-osc50-control §4.1) -----------------
+    /** The tab's settings profile spec; undefined when it has none. */
+    get settingsProfile() {
+      return this.profile?.spec;
+    }
+    /** The tab's overrides, by full key (a copy). */
+    get settingsOverrides() {
+      return { ...this.overrides };
+    }
+    /** Changes one setting for this tab only: a §4.2 key, short or full, or `colors.<name>`. */
+    setOverride(name2, value) {
+      const r = setOverride(this.overrides, name2, value);
+      if (!r.ok) return r;
+      this.overrides = r.overrides;
+      this.settingsChanged();
+      return { ok: true };
+    }
+    /** Removes one of this tab's overrides (or one colour of `colors`). */
+    unsetOverride(name2) {
+      const r = unsetOverride(this.overrides, name2);
+      if (!r.ok) return r;
+      this.overrides = r.overrides;
+      this.settingsChanged();
+      return { ok: true };
+    }
+    /** Removes all of this tab's overrides. */
+    clearOverrides() {
+      this.overrides = {};
+      this.settingsChanged();
+    }
+    /**
+     * Switches this tab's settings profile (`''`: back to settings). The
+     * overrides for keys the new profile sets go; the others stay. An
+     * unknown or unreadable profile changes nothing.
+     */
+    switchProfile(spec) {
+      const epoch = this.profileEpoch;
+      const run = this.profileQueue.then(async () => {
+        const r = await this.resolveProfile(spec);
+        if (r.ok && epoch === this.profileEpoch) {
+          this.overrides = overridesAfterProfileSwitch(this.overrides, r.values);
+          this.profile = spec ? { spec, values: r.values } : void 0;
+          this.profileVersion++;
+          this.settingsChanged();
+        }
+        return r;
+      });
+      this.profileQueue = run.catch(() => void 0);
+      return run;
+    }
+    /**
+     * OSC 1337 SetProfile (§6.3). Any output can send it, so a failure is only
+     * logged: never a reply, and never the file's contents (§9).
+     */
+    async setProfileFromSequence(spec) {
+      try {
+        const r = await this.switchProfile(spec);
+        if (!r.ok) this.host.log.info(`Session ${this.number}: SetProfile ${JSON.stringify(sanitize(spec, 80))} ignored: ${r.error}: ${sanitize(r.message, 200)}`);
+      } catch (e) {
+        this.host.log.error(`Session ${this.number}: SetProfile: ${e.message}`);
+      }
+    }
+    resolveProfile(spec) {
+      return resolveProfileSpec(spec, { profiles: this.setting("settingsProfiles", {}), readText: this.platform.readText && ((path) => this.platform.readText(path)) });
+    }
+    /** The Switch Settings Profile quick pick: the defined names, None and From File…. */
+    profileChoices() {
+      return profilePicks(this.setting("settingsProfiles", {}), this.profile?.spec);
+    }
+    /**
+     * The settings changed (VS Code's event, §4.1): a profile from
+     * `codeGty.settingsProfiles` or `SETTINGS_PATH:` is resolved again, but not
+     * a `SETTINGS_INLINE:` snapshot. A tab that has switched keeps its own
+     * profile; one that has not (its profile is the one it started with)
+     * follows `codeGty.settingsProfile`. A profile that cannot be resolved any
+     * more keeps what it had. Resolves when the tab is up to date.
+     */
+    async settingsReloaded() {
+      this.pushConfig();
+      const version = this.profileVersion;
+      const following = sameProfile(this.profile, this.startProfile);
+      const wanted = this.setting("settingsProfile", "");
+      let start = this.startProfile;
+      if (following && typeof wanted === "string") {
+        if (!wanted) start = void 0;
+        else if (wanted !== start?.spec || !isInlineSpec(wanted)) start = await this.fresh(wanted, "codeGty.settingsProfile") ?? start;
+      } else if (start && !isInlineSpec(start.spec)) {
+        start = await this.fresh(start.spec) ?? start;
+      }
+      let profile2 = following ? start : this.profile;
+      if (!following && profile2 && !isInlineSpec(profile2.spec)) profile2 = await this.fresh(profile2.spec) ?? profile2;
+      if (version !== this.profileVersion) return;
+      if (sameProfile(profile2, this.profile) && sameProfile(start, this.startProfile)) return;
+      if (profile2 && profile2.spec !== this.profile?.spec) this.overrides = overridesAfterProfileSwitch(this.overrides, profile2.values);
+      this.profile = profile2;
+      this.startProfile = start;
+      this.settingsChanged();
+    }
+    /** A spec resolved again; undefined (with a warning) when it cannot be. */
+    async fresh(spec, what = "settings profile") {
+      const r = await this.resolveProfile(spec);
+      if (r.ok) return { spec, values: r.values };
+      this.host.log.warn(`Session ${this.number}: ${what} ${JSON.stringify(sanitize(spec, 80))}: ${r.error}: ${sanitize(r.message, 200)}`);
+      return void 0;
+    }
+    /** A new session starts with `codeGty.settingsProfile`, and RIS comes back to it. */
+    async startSettingsProfile() {
+      const spec = this.setting("settingsProfile", "");
+      if (typeof spec !== "string" || !spec) return;
+      const r = await this.resolveProfile(spec);
+      if (!r.ok) {
+        this.host.log.warn(`codeGty.settingsProfile ${JSON.stringify(spec)}: ${r.message}`);
+        return;
+      }
+      this.startProfile = { spec, values: r.values };
+      this.profile = this.startProfile;
+    }
+    /** Back to the start profile with no overrides. True if that changed anything. */
+    restoreStartSettings() {
+      this.profileEpoch++;
+      this.profileVersion++;
+      if (!Object.keys(this.overrides).length && sameProfile(this.profile, this.startProfile)) return false;
+      this.overrides = {};
+      this.profile = this.startProfile;
+      return true;
+    }
+    /**
+     * RIS: no overrides, and the profile the tab started with. Called from the
+     * engine's `reset` effect, which RIS fires and DECSTR does not.
+     */
+    resetSettings() {
+      if (this.restoreStartSettings()) queueMicrotask(() => this.settingsChanged());
+    }
+    /**
+     * **Reset Terminal Settings**: the same as RIS for the tab's settings, with
+     * no reset of the screen (D-5-1).
+     */
+    resetTerminalSettings() {
+      if (this.restoreStartSettings()) this.settingsChanged();
+    }
+    /** Takes the settings layers back from a checkpoint. True if there were any. */
+    restoreSettings(meta) {
+      this.overrides = profileValues(meta?.overrides).values;
+      this.profile = restoreProfile(meta?.profile);
+      this.startProfile = restoreProfile(meta?.startProfile);
+      return !!this.profile || Object.keys(this.overrides).length > 0;
+    }
+    settingsChanged() {
+      this.pushConfig();
+      this.scheduleCheckpoint();
+      this.announceProfile();
+    }
+    /** Tells the title and the host when the tab's profile spec is not the one they last saw. */
+    announceProfile() {
+      const spec = this.profile?.spec;
+      if (spec === this.announcedProfile) return;
+      this.announcedProfile = spec;
+      this.updateTitle();
+      try {
+        this.host.onProfileChanged?.(this, spec);
+      } catch (e) {
+        this.host.log.error(`Session ${this.number}: onProfileChanged: ${e.message}`);
+      }
+    }
     // ---- actions -----------------------------------------------------------
     /** Pastes through the host engine, which applies bracketed paste and Kitty paste events. */
     async paste(text) {
@@ -8377,14 +11095,20 @@
       });
     }
     kill() {
+      this.challenges.dispose();
       this.killedByUser = true;
       if (this.spawned && !this.exited) this.sidecarClient?.kill(this.sessionId);
       this.exited = true;
       this.endProgress();
       this.resolvePid();
     }
+    /** The title the view shows: the tab's title, and its settings profile while one is active (§6.3). */
+    get viewTitle() {
+      const label = this.profile ? profileLabel(this.profile.spec) : "";
+      return label ? `${this.title} \u2014 ${label}` : this.title;
+    }
     updateTitle() {
-      this.view.title = this.title;
+      this.view.title = this.viewTitle;
     }
     persist() {
       const state2 = {
@@ -8400,6 +11124,8 @@
       for (const w of this.pidWaiters.splice(0)) w(this.shellPid);
     }
     disposeEngine() {
+      this.annotations?.dispose();
+      this.annotations = void 0;
       this.engine?.dispose();
       this.engine = void 0;
     }
@@ -8437,6 +11163,7 @@
         this.sidecarClient.kill(this.sessionId);
       }
       this.disposeEngine();
+      this.challenges.dispose();
       this.status.clear();
       this.host.onSessionClosed(this);
       this.host.onStatusChanged(this);
@@ -8922,16 +11649,31 @@ ${this.stderrTail.trim()}` : reason;
     } else {
       env = sanitized;
     }
-    set(env, "TERM", input.term, win);
-    set(env, "COLORTERM", "truecolor", win);
-    set(env, "TERM_PROGRAM", "vscode", win);
-    set(env, "TERM_PROGRAM_VERSION", input.vscodeVersion, win);
-    set(env, "CODE_GTY", "1", win);
+    set2(env, "TERM", input.term, win);
+    set2(env, "COLORTERM", "truecolor", win);
+    set2(env, "TERM_PROGRAM", "vscode", win);
+    set2(env, "TERM_PROGRAM_VERSION", input.vscodeVersion, win);
+    set2(env, "CODE_GTY", "1", win);
+    if (input.termFeatures) set2(env, "TERM_FEATURES", input.termFeatures, win);
     if (!win && shouldSetLocale(env, input.detectLocale)) {
-      set(env, "LANG", localeFor(input.uiLanguage), win);
+      set2(env, "LANG", localeFor(input.uiLanguage), win);
     }
     for (const patch of input.patches) applyPatch(env, patch, input.vars, win);
+    if (input.cliDir) appendPath(env, input.cliDir, win);
+    remove(env, "GTY_CTL_TOKEN", win);
+    if (input.ctlToken) set2(env, "GTY_CTL_TOKEN", input.ctlToken, win);
     return env;
+  }
+  function appendPath(env, dir, win) {
+    const sep2 = win ? ";" : ":";
+    const current = lookup2(env, "PATH", win);
+    if (!current) {
+      set2(env, "PATH", dir, win);
+      return;
+    }
+    const same = (a) => win ? a.toLowerCase() === dir.toLowerCase() : a === dir;
+    if (current.split(sep2).some(same)) return;
+    set2(env, "PATH", `${current}${current.endsWith(sep2) ? "" : sep2}${dir}`, win);
   }
   function shouldSetLocale(env, mode2) {
     if (mode2 === "off") return false;
@@ -8949,27 +11691,27 @@ ${this.stderrTail.trim()}` : reason;
       if (v === null) {
         remove(env, k, win);
       } else if (typeof v === "string") {
-        set(env, k, resolveVariables(v, { ...vars, env, win }), win);
+        set2(env, k, resolveVariables(v, { ...vars, env, win }), win);
       }
     }
   }
-  function keyFor(env, key2, win) {
-    if (!win) return key2;
-    const lower = key2.toLowerCase();
-    return Object.keys(env).find((k) => k.toLowerCase() === lower) ?? key2;
+  function keyFor(env, key3, win) {
+    if (!win) return key3;
+    const lower = key3.toLowerCase();
+    return Object.keys(env).find((k) => k.toLowerCase() === lower) ?? key3;
   }
-  function lookup2(env, key2, win) {
-    const exact = env[key2];
+  function lookup2(env, key3, win) {
+    const exact = env[key3];
     if (exact !== void 0 || !win) return exact;
-    const lower = key2.toLowerCase();
+    const lower = key3.toLowerCase();
     const k = Object.keys(env).find((x) => x.toLowerCase() === lower);
     return k === void 0 ? void 0 : env[k];
   }
-  function set(env, key2, value, win) {
-    env[keyFor(env, key2, win)] = value;
+  function set2(env, key3, value, win) {
+    env[keyFor(env, key3, win)] = value;
   }
-  function remove(env, key2, win) {
-    delete env[keyFor(env, key2, win)];
+  function remove(env, key3, win) {
+    delete env[keyFor(env, key3, win)];
   }
 
   // native/path.ts
@@ -9049,8 +11791,8 @@ ${this.stderrTail.trim()}` : reason;
   }
 
   // native/launch.ts
-  function planLaunch(boot2, cwd, opts) {
-    const s = (key2) => boot2.settings[key2];
+  function planLaunch(boot2, cwd, opts, ctlToken) {
+    const s = (key3) => boot2.settings[key3];
     const osKey = boot2.os === "mac" ? "osx" : boot2.os;
     let shell = { command: opts.shellPath ?? boot2.shell, args: opts.shellArgs ?? [] };
     const dir = cwd || boot2.home;
@@ -9062,7 +11804,9 @@ ${this.stderrTail.trim()}` : reason;
       vscodeVersion: boot2.version,
       detectLocale: s("terminal.integrated.detectLocale") ?? "auto",
       uiLanguage: navigator.language.split("-")[0] || "en",
+      termFeatures: featureString(featureFlags((k, d) => s(`codeGty.${k}`) ?? d)),
       patches: [s(`terminal.integrated.env.${osKey}`) ?? {}, s("codeGty.env") ?? {}, opts.env ?? {}],
+      ctlToken,
       vars: { workspaceFolder: void 0, userHome: boot2.home, pathSeparator: boot2.os === "windows" ? "\\" : "/", cwd: dir }
     });
     env.TERM_PROGRAM = "code-gty";
@@ -9144,17 +11888,38 @@ ${this.stderrTail.trim()}` : reason;
   }
 
   // native/platform.ts
+  var blink;
+  var MARK = "\u25CF ";
+  function blinkTitle(on) {
+    if (!on) {
+      blink?.stop();
+      return;
+    }
+    if (blink) return;
+    const strip = () => {
+      if (document.title.startsWith(MARK)) document.title = document.title.slice(MARK.length);
+    };
+    const timer = setInterval(() => document.title.startsWith(MARK) ? strip() : document.title = MARK + document.title, 800);
+    const stop = () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", stop);
+      strip();
+      blink = void 0;
+    };
+    window.addEventListener("focus", stop);
+    blink = { timer, stop };
+  }
   function nativePlatform(boot2) {
-    const read = (section2, key2) => boot2.settings[`${section2}.${key2}`];
+    const read = (section2, key3) => boot2.settings[`${section2}.${key3}`];
     const log2 = (level) => (message) => {
       console[level](message);
       send({ type: "log", level, message });
     };
     return {
       os: boot2.os,
-      setting: (key2, fallback) => read("codeGty", key2) ?? fallback,
-      terminalSetting: (key2, fallback) => read("terminal.integrated", key2) ?? fallback,
-      webviewConfig: () => buildWebviewConfig(read, boot2.os),
+      setting: (key3, fallback) => read("codeGty", key3) ?? fallback,
+      terminalSetting: (key3, fallback) => read("terminal.integrated", key3) ?? fallback,
+      webviewConfig: (layers) => buildWebviewConfig(read, boot2.os, layers),
       workspaceName: void 0,
       log: { info: log2("info"), warn: log2("warn"), error: log2("error") },
       clipboard: {
@@ -9162,6 +11927,34 @@ ${this.stderrTail.trim()}` : reason;
         writeText: async (text) => send({ type: "clipboardWrite", text })
       },
       windowFocused: () => document.hasFocus(),
+      hostname: () => boot2.hostname,
+      readText: async (path) => {
+        const r = await request({ type: "readText", path }, 1e4);
+        if (typeof r?.text !== "string") throw new Error(typeof r?.error === "string" ? r.error : "no answer");
+        return r.text;
+      },
+      // Browser mode: the browser downloads it (the server may be on another machine). The app: Rust saves to Downloads.
+      saveFile: async (name2, bytes) => {
+        if (inBrowser) {
+          const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = name2;
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 6e4);
+          return "your browser's downloads";
+        }
+        const r = await request({ type: "saveFile", name: name2, data: encodeBase64(bytes) }, 6e4);
+        if (typeof r?.path !== "string") throw new Error(typeof r?.error === "string" ? r.error : "no answer");
+        return r.path;
+      },
+      requestAttention: (kind) => {
+        if (inBrowser) blinkTitle(kind !== "none");
+        else send({ type: "attention", kind });
+      },
       colorScheme: () => matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark",
       showMessage: (level, text, options, ...items) => {
         if (!options.modal && !document.hasFocus()) send({ type: "notify", title: "Ghostty", body: text });
@@ -9169,6 +11962,23 @@ ${this.stderrTail.trim()}` : reason;
       },
       // The tab title already shows progress; the window has no status bar.
       progress: () => ({ report: () => void 0, done: () => void 0 }),
+      ui: inBrowser ? "browser" : "app",
+      inspectSetting: (key3) => Object.prototype.hasOwnProperty.call(boot2.settings, key3) ? "file" : void 0,
+      // gty --persist: Rust rewrites settings.json, and the page uses the file as it is now (§4.3).
+      updateSetting: async (key3, change, scope) => {
+        if (scope === "user" || scope === "workspace") return { ok: false, error: "noPersist", message: `this terminal saves to its settings file (${boot2.settingsFile}), not to ${scope} settings` };
+        const value = change(boot2.settings[key3]);
+        const r = await request({ type: "settingsUpdate", key: key3, ...value === void 0 ? {} : { value } }, 1e4);
+        if (r?.ok !== true) return { ok: false, error: "badSettingsFile", message: typeof r?.error === "string" ? r.error : `no answer saving ${boot2.settingsFile}` };
+        if (typeof r.settings === "object" && r.settings !== null && !Array.isArray(r.settings)) boot2.settings = r.settings;
+        return { ok: true, scope: "file" };
+      },
+      verifyLocalMac: async (message, mac) => {
+        const r = await request({ type: "verifyLocalMac", message, mac });
+        return typeof r?.ok === "boolean" ? r.ok : void 0;
+      },
+      // No tabs in the native app: the colour has nowhere to go.
+      setTabColor: () => void 0,
       openLink: async (kind, text) => {
         if (kind === "url" && /^https?:\/\//i.test(text)) send({ type: "open", url: text });
       }
@@ -9283,8 +12093,8 @@ ${this.stderrTail.trim()}` : reason;
     vtModule() {
       return this.module;
     }
-    planLaunch(cwd, opts) {
-      return planLaunch(boot, cwd, opts);
+    planLaunch(cwd, opts, ctl) {
+      return planLaunch(boot, cwd, opts, ctl?.token);
     }
     open(view) {
       const claim = (boot.mode === "browser" ? savedState()?.sessionId : void 0) ?? boot.attach ?? void 0;
@@ -9311,6 +12121,11 @@ ${this.stderrTail.trim()}` : reason;
         }
       }
     }
+    /** settings.json changed (§4.4): every session reads it again, as VS Code's sessions do on its event. */
+    settingsChanged(settings) {
+      boot.settings = settings;
+      for (const s of this.sessions) void s.settingsReloaded();
+    }
     /** "Keep Running" after closing: the window stays, with the same session. */
     reopen(s) {
       s.bindView(s.view);
@@ -9325,6 +12140,7 @@ ${this.stderrTail.trim()}` : reason;
     const host2 = new NativeHost(module);
     const view = new WindowView();
     host2.open(view);
+    onSettings((settings) => host2.settingsChanged(settings));
     onClose(() => view.dispose());
   }
 

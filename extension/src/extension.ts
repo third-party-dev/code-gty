@@ -61,6 +61,33 @@ export function activate(context: vscode.ExtensionContext): CodeGtyApi {
   });
   register('codeGty.manageSessions', () => manageSessions(manager));
   register(
+    'codeGty.switchSettingsProfile',
+    withActive(async (s) => {
+      const picks = s.profileChoices();
+      const choice = await vscode.window.showQuickPick(
+        picks.map((p) => ({ label: p.label, description: p.description, pick: p })),
+        { title: 'Switch Settings Profile', placeHolder: s.settingsProfile ? `Active: ${s.settingsProfile}` : 'No settings profile is active' },
+      );
+      if (!choice) return;
+      let spec = choice.pick.spec;
+      if (choice.pick.action === 'file') {
+        const files = await vscode.window.showOpenDialog({ canSelectMany: false, openLabel: 'Use as Settings Profile', filters: { 'JSON files': ['json', 'jsonc'] } });
+        const file = files?.[0];
+        if (!file) return;
+        // The file is read where the terminal runs; only a path there can be used.
+        if (file.scheme !== 'file') {
+          void vscode.window.showWarningMessage(`Settings profile: ${file.toString()} is not a file on the machine the terminal runs on.`);
+          return;
+        }
+        spec = `SETTINGS_PATH:${file.fsPath}`;
+      }
+      const r = await s.switchProfile(spec);
+      if (!r.ok) void vscode.window.showWarningMessage(`Settings profile: ${r.message}`);
+      else if (r.ignored.length) void vscode.window.showInformationMessage(`Settings profile: ignored ${r.ignored.join(', ')} (not a setting a terminal may change).`);
+    }),
+  );
+  register('codeGty.resetTerminalSettings', withActive((s) => s.resetTerminalSettings()));
+  register(
     'codeGty.rename',
     withActive(async (s) => {
       const name = await vscode.window.showInputBox({ prompt: 'Terminal name (empty to reset)', value: s.title });

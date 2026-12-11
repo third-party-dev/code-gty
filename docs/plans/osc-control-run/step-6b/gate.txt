@@ -1,0 +1,20 @@
+=== G-rs (2026-12-10T13:48:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/sidecar && cargo clippy --all-targets -- -D warnings && cargo test
+GATE G-rs PASS rc=0 0s
+
+=== G-docker-unit (2026-12-10T13:48:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 1s
+
+=== G-cli (2026-12-10T13:48:57+00:00)
+$ cd sidecar && cargo build && cd ../extension && node --import tsx --test test/conformance/cli.test.ts
+GATE G-cli PASS rc=0
+
+=== G-docker-app (2026-12-10T13:48:57+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-app . && docker build --target test-app-deps .
+GATE G-docker-app PASS rc=0 1s
+
+=== G-cli detail: pty::answered_by_gty and pty::another_terminal_answers_only_da1 pass in G-rs; cli.test.ts 2/2 pass (D-6b-21)
+=== test-diff check: tracked tests unchanged; untracked tests from steps 1-6a unchanged except settingsProfile.test.ts until() helper (pre-approved D-6a-17, no assertion changed). Dockerfile: additions only (cli.sh in test-app-deps). No .skip/todo/#[ignore]. PASS
+=== dependency check: package-lock, Cargo.* unchanged. PASS
+=== protected files: gty-linux-x64 mtime 2026-11-27, dist/ untouched (D-6b-22). PASS

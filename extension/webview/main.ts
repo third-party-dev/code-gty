@@ -106,6 +106,7 @@ function termOptions(cfg: WebviewConfig): TermOptions {
     drawBoldTextInBrightColors: cfg.drawBoldTextInBrightColors,
     minimumContrastRatio: cfg.minimumContrastRatio,
     customGlyphs: cfg.customGlyphs,
+    highlightCursorLine: cfg.highlightCursorLine,
     scrollback: cfg.scrollback,
     wordSeparators: cfg.wordSeparators,
     macOptionIsMeta: cfg.macOptionIsMeta,
@@ -385,7 +386,7 @@ async function init(cfg: WebviewConfig): Promise<void> {
   document.body.style.backgroundColor = theme.background;
   term = new GtyTerminal(vt, container, findEl, termOptions(cfg), theme, {
     input: (data, binary) => post({ type: 'input', data, binary }),
-    requestResize: (cols, rows, cellWidth, cellHeight) => post({ type: 'resize', cols, rows, cellWidth, cellHeight }),
+    requestResize: (cols, rows, cellWidth, cellHeight, dpr) => post({ type: 'resize', cols, rows, cellWidth, cellHeight, dpr }),
     bell,
     selectionChanged: (text) => {
       if (config?.copyOnSelection && text) post({ type: 'copy', text });
@@ -443,6 +444,9 @@ function handle(msg: HostToWebview): void {
       break;
     case 'scrollToCommand':
       term?.scrollToPrompt(msg.direction === 'previous' ? -1 : 1);
+      break;
+    case 'annotations':
+      term?.annotate(msg);
       break;
     case 'exit':
       exited = true;

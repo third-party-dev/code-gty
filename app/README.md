@@ -100,7 +100,100 @@ The viewer is chosen by `gty.viewer` in the settings file, `GTY_VIEWER`, or the 
 
 `codeGty.fontFamily` picks the font: the bundled `"'IosevkaTerm Nerd Font Mono', monospace"` (the default) or `"'JetBrainsMono Nerd Font Mono', monospace"`, or any font installed on the machine, by name. In browser mode, the font must be installed where the browser runs, and some browsers hide fonts you installed yourself; when no font named can be drawn, gty says so and uses a generic monospace font.
 
-Settings are read at start. The colour theme follows the system's light or dark mode (VS Code's Dark Modern and Light Modern colours); `codeGty.colors` overrides it.
+The file is checked about once a second, so a hand edit or a `gty ... --persist` (below) applies to every open gty window and tab without a restart. The two keys read only at start, `gty.viewer` and `gty.browser`, need one. The colour theme follows the system's light or dark mode (VS Code's Dark Modern and Light Modern colours); `codeGty.colors` overrides it.
+
+Settings a terminal can change while it runs, for programs and for the `gty` commands below (the appearance keys): `codeGty.fontFamily`, `codeGty.fontSize`, `codeGty.colors`, `codeGty.highlightCursorLine` and the `terminal.integrated.*` font, cursor, scrollback, contrast, glyph and bell settings. The settings that decide what programs may do:
+
+| Setting | Default | |
+|---|---|---|
+| `codeGty.settingsProfiles` | `{}` | named settings profiles: objects of the appearance keys, as in this file |
+| `codeGty.settingsProfile` | `""` | the profile new terminals start with (none, a name, or a spec, see below) |
+| `codeGty.programSettings` | `"save"` | `save`: programs change a tab, and save when signed; `tab`: a tab only, nothing saved; `off`: no changes at all (queries still answer) |
+| `codeGty.downloads` | `"ask"` | `ask` or `off`: files a program offers with `OSC 1337 ; File=...;inline=0` |
+| `codeGty.openUrl` | `"ask"` | `ask` or `off`: web addresses a program asks to open (`OSC 1337 ; OpenURL=`) |
+| `codeGty.highlightCursorLine` | `false` | a band behind the cursor's row |
+
+`codeGty.cli` is a VS Code setting (it puts a `gty` shim on `PATH` in the extension's terminals) and does nothing here.
+
+## Controlling the terminal
+
+Programs in a tab, and the `gty` command, can change how that tab looks, and save changes to `settings.json`. It works the same in the window and in browser mode.
+
+### The `gty` commands
+
+In a gty terminal (and in VS Code's terminals, see the extension's README), `gty` has commands that act on the terminal they run in. They are in the same file as the app, on Linux, Alpine, Windows and macOS:
+
+```sh
+gty font                          # this tab's font and size
+gty font "Fira Code" --size 14    # this tab only; a bare family gets `monospace` added
+gty font --bigger 2               # or --smaller, --size N, --reset
+gty set cursorStyle underline     # KEY: a short name or a full key; VALUE: JSON, else a string
+gty set colors.background '"#101010"'
+gty get                           # every key the tab can change, with its value and layer
+gty get font --json
+gty unset colors                  # or --all
+gty profile                       # the active settings profile, and the names defined
+gty profile Presenter             # a name from codeGty.settingsProfiles
+gty profile ./work.json#/gty/presenter   # a file, and optionally an object inside it
+gty profile --clear
+gty set font "JetBrainsMono Nerd Font Mono" --persist   # save it to settings.json
+gty token                         # this terminal's GTY_CTL_TOKEN (see Saving)
+```
+
+A change without `--persist` is for that tab only: it is kept when the window reloads or the session is attached from another window, and forgotten when the tab closes. The short names are `font`, `size`, `lineHeight`, `letterSpacing`, `fontWeight`, `fontWeightBold`, `cursorStyle`, `cursorBlinking`, `cursorWidth`, `drawBoldTextInBrightColors`, `minimumContrastRatio`, `customGlyphs`, `scrollback`, `colors`, `highlightCursorLine` and `bell`. Nothing else can be changed this way: not the shell, `env`, keys, the clipboard policy or the viewer. `gty get` reads those 16 and a few read-only policy settings (`osc52`, `notifications`, `images`, `progress`, `programSettings`, `settingsProfile`), and no others.
+
+Exit codes: 0 done, 1 refused or failed (the message says why), 2 usage, 3 not in a gty terminal (the terminal did not answer: `gty` asks it, then asks the standard "what are you" question, and a different terminal answers only the second). Inside tmux, `gty` wraps its requests for passthrough (`set -g allow-passthrough on`); it does not work in GNU screen. Over SSH it works through the terminal, and `--persist` then needs the token (below).
+
+**The command names are provisional.** They may move under one word later, and nothing is promised until then.
+
+### Settings profiles
+
+A settings profile is a named set of appearance keys that one tab switches to, without changing `settings.json`:
+
+```json
+"codeGty.settingsProfiles": {
+  "Presenter": { "codeGty.fontSize": 22, "terminal.integrated.lineHeight": 1.2 },
+  "Light":     { "codeGty.colors": { "background": "#fdfdfd", "foreground": "#222" } }
+},
+"codeGty.settingsProfile": ""
+```
+
+A tab uses, from lowest to highest: the settings, its profile, and its own changes (`gty set`, OSC 50, `SetColors`...). Switching profile removes the tab's own changes to the keys the profile sets, and leaves the others. A profile can be:
+
+| Spec | |
+|---|---|
+| a name, or `NAME:<name>` | an entry of `codeGty.settingsProfiles` |
+| `SETTINGS_PATH:<path>` | a JSON file (comments allowed), by absolute path, up to 1 MiB; a whole `settings.json` works, and only its appearance keys apply |
+| `SETTINGS_PTR:<path>:<pointer>` | an object inside a JSON file, by [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) (a `:` in it is written `%3A`) |
+| `SETTINGS_INLINE:<base64 JSON>` | the object itself (what `gty profile FILE` sends: it reads the file where the shell runs) |
+
+A program switches with `OSC 1337 ; SetProfile=<spec> ST`; the active profile shows in the window title (`vim — Presenter`). `gty profile --persist` saves the spec as `codeGty.settingsProfile` (a file is saved by path, so later edits to it apply). A tab that never switched follows that setting as it changes. The full reset, `ESC c` (RIS), removes a tab's own changes and returns it to the profile it started with; `gty unset --all` removes only the tab's own changes, and `gty profile --clear` goes back to the settings with no profile.
+
+### Sequences
+
+All are `OSC 1337 ; <body> ST`, and work in the window and in browser mode. Those that change a tab are refused when `codeGty.programSettings` is `off`.
+
+- **Replies**: `ReportCellSize`, `Capabilities` (also set as `TERM_FEATURES` in new shells), `ReportVariable=<base64 name>` (`name`, `path`, `columns`, `rows`, `hostname`, `username`, `profileName`, `termid`, `user.<x>`; never the environment or files).
+- **The tab's look**: `CursorShape=0/1/2`, `SetColors=` (`fg`, `bg`, `curbg`, `black`...`br_white`, `selbg`, `selfg`, `curfg`, `preset=<name>`; `tab=` is ignored here, there are no tabs), `HighlightCursorLine=yes/no`, `ClearScrollback`, `SetProfile=`. `UnicodeVersion` is accepted and ignored (one width table).
+- **Session information**: `CurrentDir=`, `RemoteHost=<user>@<host>` (file links are not opened when the host is another machine), `SetUserVar=<name>=<base64>`, `SetMark` (adds a stop for command navigation).
+- **Clipboard, attention, notifications**: `Copy=:<base64>` and `CopyToClipboard` ... `EndCopy` under `codeGty.osc52` (the text between them is also shown), `Notification=` under `codeGty.notifications`, `RequestAttention=yes/once/fireworks/no` (the window asks for attention in the taskbar or dock; in browser mode the page title blinks until focused).
+- **Annotations**: `AddAnnotation=` and `AddHiddenAnnotation=` mark text with a dotted underline and a tooltip. They follow their text as it scrolls and is resized, but not a reload, a reattach, or the alternate screen (full-screen programs). At most 256 per tab, text up to 1024 characters.
+- **Needing a click**: `File=...;inline=0` (and the multipart form) offers a file: a message names it and its size, and **Save** puts it in your Downloads folder (a `name (1).ext` when the name is taken); in browser mode the browser downloads it instead. Up to 16 MiB. `OpenURL=:<base64>` shows the address in a message, and **Open** opens it (`http` and `https` only). Both are off with `codeGty.downloads` / `codeGty.openUrl` set to `off`.
+
+OSC 50 works as in xterm and Konsole: `OSC 50 ; ? ST` answers `<family>:size=<n>`; `OSC 50 ; <family>:size=<n> ST` sets the tab's font; `#+n`, `#-n`, `#0` and `#<n>` step the size, reset it, or pick the n-th bundled family; Konsole's `CursorShape=`, `BlinkingCursorEnabled=`, `CustomCursorColor=` and `UseCustomCursorColor=` set the cursor.
+
+### Saving
+
+`--persist` rewrites one key of `settings.json` (atomically, in your key order, never overwriting a file that is not a JSON object; it is written with two-space indentation, so hand-made layout is not kept) and every gty window picks it up. A key with a `codeGty.*` name is saved under it (`gty font X --persist` writes `codeGty.fontFamily`); the others are saved as `terminal.integrated.*`. After saving, the tab follows the setting again; if its profile sets the key, the profile still wins for that tab, and `gty` says so.
+
+Nothing a program prints can save: a `cat`ed file or a remote host can change a tab but not `settings.json`. A save is accepted only if it is signed over a one-time challenge from the tab (10 seconds, one use, at most 8 waiting), with either of:
+
+- the **local secret**, `ctl-v1.key` in gty's per-user runtime directory (the daemon's, mode 0700; the file is 0600), when `gty` runs on the same machine as the terminal as the same user. This covers the window, browser mode and SSH to the same machine, and needs no setup;
+- the **session token**, `GTY_CTL_TOKEN` in the shell's environment (128 random bits per terminal), for other machines, containers and other users: forward it with `ssh -o SendEnv=GTY_CTL_TOKEN` (and `AcceptEnv GTY_CTL_TOKEN` on the server), or `gty token`, then `--token`. Printing the token puts it in the scrollback.
+
+Neither secret is ever written to the terminal. Without a valid proof the change still applies to the tab, and `gty` exits 1 with "applied to this tab; not saved" and the reason. `codeGty.programSettings` set to `tab` refuses all saves. Anything that can read the token (a program in a shell that has it) can save settings, which is the trust you give by forwarding it.
+
+A request that asks for a settings profile file, from any output, can learn whether a path exists and is JSON, and the names of the file's top-level keys (never its contents). `codeGty.programSettings: "off"` closes that.
 
 ## How it fits together
 
@@ -112,7 +205,7 @@ window (tao) + system web view (wry: WebKitGTK, WKWebView, WebView2)
             │                        a window view and a native platform
             ├─ WebSocket (127.0.0.1, random token, origin checked)
             │    └─ bridge.rs ── daemon socket ── PTYs   (same daemon as VS Code)
-            └─ window.ipc ── main.rs: title, clipboard, web links, notifications, close
+            └─ window.ipc ── main.rs: title, clipboard, web links, notifications, attention, saved files and settings, close
 ```
 
 The page is built by `npm run build` in `extension/` (it writes `app/assets/`); `cargo build` embeds it. The Linux builds use `--features page-payload` instead: the page is not built in, and `app/pack.sh` appends it to the launcher once, for both programs (a program built that way runs only from its launcher).

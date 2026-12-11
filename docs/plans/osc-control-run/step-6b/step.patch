@@ -1,0 +1,3365 @@
+diff --git a/sidecar/src/native/ctl.rs b/sidecar/src/native/ctl.rs
+new file mode 100644
+index 0000000..a1940ba
+--- /dev/null
++++ b/sidecar/src/native/ctl.rs
+@@ -0,0 +1,1785 @@
++//! `gty font | set | get | unset | profile`: the command that changes the
++//! settings of the terminal it runs in (PLAN-osc1337-osc50-control §8).
++//!
++//! It talks only through the terminal: it writes `OSC 1337 ; Gty.Ctl=<base64
++//! JSON> ST` requests to the controlling terminal, then DA1 (`CSI c`), and
++//! reads the replies in raw mode. gty answers every request before DA1's
++//! answer; a terminal that answers DA1 with no `Gty.Ctl=` reply first is not
++//! gty (exit 3). So it works wherever the shell is: over SSH, in `sudo`, in
++//! containers, inside tmux (wrapped in tmux's passthrough).
++//!
++//! The app, browser mode and `gty-sidecar ctl` all run [`main`]. Compiled in
++//! every build of the crate (not only the `native` feature), because the
++//! VS Code extension's sidecar carries it too (its `gty` shim).
++//!
++//! Saving (`--persist`) is sent as asked, without a challenge or a signature
++//! (they come with step 7 of the plan); the terminal applies the change to the
++//! tab and answers `notTrusted`, which is reported (exit 1).
++
++use serde_json::{json, Map, Value};
++use std::collections::HashMap;
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::time::{Duration, Instant};
++
++/// The words `gty` dispatches here (top level for now; provisional, §8.1).
++pub const WORDS: [&str; 5] = ["font", "set", "get", "unset", "profile"];
++
++pub const EXIT_OK: i32 = 0;
++/// Refused or failed: the message comes from the terminal's reply.
++pub const EXIT_FAILED: i32 = 1;
++pub const EXIT_USAGE: i32 = 2;
++/// Not in a gty terminal (or no terminal at all).
++pub const EXIT_NOT_GTY: i32 = 3;
++/// Ctrl+C while waiting (as a shell reports SIGINT).
++pub const EXIT_INTERRUPTED: i32 = 130;
++
++/// How long to wait for the replies: ops that may wait for something (a file,
++/// a save) get the longer time (§7).
++const WAIT_SHORT: Duration = Duration::from_secs(2);
++const WAIT_LONG: Duration = Duration::from_secs(10);
++/// Once every reply is in, how long DA1's answer may still take (it follows at
++/// once in gty; this only bounds a terminal that drops it).
++const DA1_GRACE: Duration = Duration::from_millis(500);
++/// Profile files are read up to this size, as the terminal reads them (§6.2).
++const MAX_PROFILE_FILE: u64 = 1024 * 1024;
++/// The terminal holds an unterminated OSC 1337 command up to 1 MiB
++/// (engine/iterm.ts `MAX_ITERM_COMMAND`); stay under it.
++const MAX_REQUEST: usize = 1_000_000;
++/// Input kept while looking for the replies; more than this is not ours.
++const MAX_PENDING: usize = 4 * 1024 * 1024;
++
++pub fn is_word(word: &str) -> bool {
++    WORDS.contains(&word)
++}
++
++const USAGE: &str = "\
++usage: gty font                              this tab's font and size
++       gty font FAMILY [--size N]            this tab only
++       gty font --size N | --bigger [N] | --smaller [N] | --reset
++       gty set KEY VALUE                     KEY: a short name or a full key; VALUE: JSON, else a string
++       gty get [KEY] [--json]
++       gty unset KEY | --all
++       gty profile                           the active settings profile, and the names defined
++       gty profile NAME | FILE[#POINTER] | --name NAME | --clear
++       ... any change with --persist[=user|workspace] to save it to settings
++These command names are provisional and may change.";
++
++// ---- arguments ------------------------------------------------------------------
++
++/// `--persist`, with an optional scope.
++#[derive(Debug, Clone, PartialEq)]
++pub enum Persist {
++    /// The scope the value comes from now (the terminal decides).
++    Auto,
++    User,
++    Workspace,
++}
++
++impl Persist {
++    fn json(&self) -> Value {
++        match self {
++            Persist::Auto => Value::Bool(true),
++            Persist::User => json!("user"),
++            Persist::Workspace => json!("workspace"),
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum FontChange {
++    /// Read the tab's font and size.
++    Show,
++    Set { family: Option<String>, size: Option<f64> },
++    Step(i64),
++    /// Remove the tab's font and size overrides.
++    Reset,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum ProfileArg {
++    /// Read: the active spec and the names defined.
++    Show,
++    /// Back to settings (`--clear`).
++    Clear,
++    /// A name in `codeGty.settingsProfiles` (`--name` forces this reading).
++    Name(String),
++    /// A JSON(C) file, with an optional JSON Pointer into it (`FILE#/pointer`).
++    File { path: String, pointer: Option<String> },
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum Op {
++    Font(FontChange),
++    Set { key: String, value: Value },
++    Get { key: Option<String> },
++    Unset { key: Option<String>, all: bool },
++    Profile(ProfileArg),
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub struct Command {
++    pub op: Op,
++    pub persist: Option<Persist>,
++    pub json: bool,
++}
++
++/// What `parse` gives besides a command.
++#[derive(Debug, PartialEq)]
++pub enum ParseError {
++    /// `--help`: print the usage, exit 0.
++    Help,
++    /// A usage error (exit 2), with what was wrong.
++    Usage(String),
++}
++
++fn usage<T>(msg: impl Into<String>) -> Result<T, ParseError> {
++    Err(ParseError::Usage(msg.into()))
++}
++
++/// An argument that is an option: `-x`/`--xyz`, but not a negative number
++/// (`gty set letterSpacing -1`) or a lone `-`.
++fn is_option(a: &str) -> bool {
++    a.starts_with('-') && a.len() > 1 && !a[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.')
++}
++
++/// Parses the words after `gty` (the first is one of [`WORDS`]).
++pub fn parse(args: &[String]) -> Result<Command, ParseError> {
++    let Some(word) = args.first() else { return usage("no command") };
++    let mut positional: Vec<String> = Vec::new();
++    let mut persist = None;
++    let mut json = false;
++    // Options, by command.
++    let mut size: Option<f64> = None;
++    let mut step: Option<i64> = None;
++    let mut reset = false;
++    let mut all = false;
++    let mut clear = false;
++    let mut name: Option<String> = None;
++
++    let mut i = 1;
++    let mut only_positional = false;
++    while i < args.len() {
++        let a = args[i].as_str();
++        i += 1;
++        if only_positional || !is_option(a) {
++            positional.push(a.to_string());
++            continue;
++        }
++        let (flag, inline) = match a.split_once('=') {
++            Some((f, v)) => (f, Some(v)),
++            None => (a, None),
++        };
++        // The value of an option that takes one: `--size=N` or `--size N`.
++        let mut value = |what: &str| -> Result<String, ParseError> {
++            if let Some(v) = inline {
++                return Ok(v.to_string());
++            }
++            match args.get(i) {
++                Some(v) => {
++                    i += 1;
++                    Ok(v.clone())
++                }
++                None => usage(format!("{flag} needs {what}")),
++            }
++        };
++        match (word.as_str(), flag) {
++            (_, "--") if inline.is_none() => only_positional = true,
++            (_, "-h" | "--help") => return Err(ParseError::Help),
++            (_, "--json") if inline.is_none() => json = true,
++            (_, "--persist") => {
++                persist = Some(match inline {
++                    None => Persist::Auto,
++                    Some("user") => Persist::User,
++                    Some("workspace") => Persist::Workspace,
++                    Some(other) => return usage(format!("--persist={other}: the scope is user or workspace")),
++                })
++            }
++            ("font", "--size") => {
++                let v = value("a size")?;
++                match v.parse::<f64>() {
++                    Ok(n) if n.is_finite() && n > 0.0 => size = Some(n),
++                    _ => return usage(format!("--size {v}: not a size")),
++                }
++            }
++            ("font", "--bigger" | "--smaller") => {
++                if step.is_some() {
++                    return usage("one of --bigger and --smaller");
++                }
++                // An optional count: the next argument if it is a whole number.
++                let n = match inline {
++                    Some(v) => Some(v.to_string()),
++                    None => match args.get(i) {
++                        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
++                            i += 1;
++                            Some(v.clone())
++                        }
++                        _ => None,
++                    },
++                };
++                let n = match n {
++                    None => 1,
++                    Some(v) => match v.parse::<i64>() {
++                        Ok(n) if (1..=66).contains(&n) => n,
++                        _ => return usage(format!("{flag} {v}: a whole number from 1 to 66")),
++                    },
++                };
++                step = Some(if flag == "--bigger" { n } else { -n });
++            }
++            ("font", "--reset") if inline.is_none() => reset = true,
++            ("unset", "--all") if inline.is_none() => all = true,
++            ("profile", "--clear") if inline.is_none() => clear = true,
++            ("profile", "--name") => name = Some(value("a name")?),
++            _ => return usage(format!("unknown option {a} for gty {word}")),
++        }
++    }
++
++    let op = match word.as_str() {
++        "font" => {
++            let family = match positional.len() {
++                0 => None,
++                1 => Some(positional.remove(0)),
++                _ => return usage("gty font takes one FAMILY (quote a name with spaces)"),
++            };
++            if family.as_deref() == Some("") {
++                return usage("the font family is empty");
++            }
++            let exclusive = [family.is_some() || size.is_some(), step.is_some(), reset];
++            if exclusive.iter().filter(|x| **x).count() > 1 {
++                return usage("gty font takes FAMILY and --size, or --bigger, --smaller or --reset alone");
++            }
++            if reset {
++                Op::Font(FontChange::Reset)
++            } else if let Some(n) = step {
++                Op::Font(FontChange::Step(n))
++            } else if family.is_some() || size.is_some() {
++                Op::Font(FontChange::Set { family: family.map(|f| css_family(&f)), size })
++            } else {
++                Op::Font(FontChange::Show)
++            }
++        }
++        "set" => {
++            if positional.len() != 2 {
++                return usage("gty set takes KEY and VALUE");
++            }
++            let raw = positional.pop().unwrap_or_default();
++            let key = positional.pop().unwrap_or_default();
++            if key.is_empty() {
++                return usage("the key is empty");
++            }
++            Op::Set { key, value: parse_value(&raw) }
++        }
++        "get" => {
++            if positional.len() > 1 {
++                return usage("gty get takes at most one KEY");
++            }
++            Op::Get { key: positional.pop() }
++        }
++        "unset" => match (positional.len(), all) {
++            (0, true) => Op::Unset { key: None, all: true },
++            (1, false) if !positional[0].is_empty() => Op::Unset { key: positional.pop(), all: false },
++            (0, false) => return usage("gty unset takes KEY or --all"),
++            _ => return usage("gty unset takes KEY or --all, not both"),
++        },
++        "profile" => {
++            if [clear, name.is_some(), !positional.is_empty()].iter().filter(|x| **x).count() > 1 || positional.len() > 1 {
++                return usage("gty profile takes one NAME or FILE, --name NAME, or --clear");
++            }
++            if let Some(n) = name {
++                if n.is_empty() {
++                    return usage("the name is empty");
++                }
++                Op::Profile(ProfileArg::Name(n))
++            } else if clear {
++                Op::Profile(ProfileArg::Clear)
++            } else if let Some(arg) = positional.pop() {
++                if arg.is_empty() {
++                    return usage("the profile is empty (gty profile --clear goes back to settings)");
++                }
++                Op::Profile(profile_arg(&arg, |p| Path::new(p).is_file()))
++            } else {
++                Op::Profile(ProfileArg::Show)
++            }
++        }
++        other => return usage(format!("unknown command {other:?}")),
++    };
++
++    if persist.is_some() {
++        let reads = matches!(op, Op::Get { .. } | Op::Font(FontChange::Show) | Op::Profile(ProfileArg::Show));
++        if reads {
++            return usage(format!("gty {word} only reads: there is nothing to --persist"));
++        }
++    }
++    Ok(Command { op, persist, json })
++}
++
++/// `VALUE` of `gty set`: JSON if it parses, else the text itself.
++pub fn parse_value(raw: &str) -> Value {
++    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
++}
++
++/// CSS generic families: left unquoted.
++const GENERIC_FAMILIES: [&str; 10] =
++    ["monospace", "ui-monospace", "serif", "sans-serif", "system-ui", "cursive", "fantasy", "emoji", "math", "fangsong"];
++
++/// `gty font X`: a bare family is quoted and followed by `monospace`, so a
++/// missing font still gives a fixed-width one. A CSS list (with a comma or
++/// quotes) or a generic family is used as it is (§8.1).
++pub fn css_family(family: &str) -> String {
++    let f = family.trim();
++    if f.contains(',') || f.starts_with('\'') || f.starts_with('"') || GENERIC_FAMILIES.contains(&f) {
++        return f.to_string();
++    }
++    format!("'{}', monospace", f.replace('\\', "\\\\").replace('\'', "\\'"))
++}
++
++/// `gty profile ARG`: a file (it exists, or has a path separator), with a
++/// pointer after the last `#` that is followed by `/`; else a name.
++pub fn profile_arg(arg: &str, is_file: impl Fn(&str) -> bool) -> ProfileArg {
++    let looks_like_path = |p: &str| is_file(p) || p.contains('/') || (cfg!(windows) && p.contains('\\'));
++    if let Some(at) = arg.rfind("#/") {
++        let (path, pointer) = (&arg[..at], &arg[at + 1..]);
++        if !path.is_empty() && looks_like_path(path) {
++            return ProfileArg::File { path: path.to_string(), pointer: Some(pointer.to_string()) };
++        }
++    }
++    if looks_like_path(arg) {
++        return ProfileArg::File { path: arg.to_string(), pointer: None };
++    }
++    ProfileArg::Name(arg.to_string())
++}
++
++/// A spec prefix (`^[A-Z][A-Z0-9_]*:`, §6.2): a name that looks like one is
++/// sent as `NAME:<name>`.
++fn has_spec_prefix(s: &str) -> bool {
++    let Some(colon) = s.find(':') else { return false };
++    let p = &s.as_bytes()[..colon];
++    !p.is_empty() && p[0].is_ascii_uppercase() && p.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
++}
++
++pub fn name_spec(name: &str) -> String {
++    if has_spec_prefix(name) {
++        format!("NAME:{name}")
++    } else {
++        name.to_string()
++    }
++}
++
++// ---- requests -------------------------------------------------------------------
++
++/// Where the command runs: what it needs from the environment.
++#[derive(Debug, Clone, Default)]
++pub struct Env {
++    /// `$TMUX` is set: wrap everything in tmux's passthrough.
++    pub tmux: bool,
++    /// `$STY` is set (GNU screen), and not tmux.
++    pub screen: bool,
++    /// `$SSH_CONNECTION` is set.
++    pub ssh: bool,
++    /// The shell looks like a gty one (`CODE_GTY` or `TERM_PROGRAM=code-gty`).
++    pub gty_shell: bool,
++    /// For relative profile paths.
++    pub cwd: PathBuf,
++}
++
++impl Env {
++    pub fn from_process() -> Env {
++        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
++        let tmux = set("TMUX");
++        Env {
++            tmux,
++            screen: !tmux && set("STY"),
++            ssh: set("SSH_CONNECTION"),
++            gty_shell: set("CODE_GTY") || std::env::var("TERM_PROGRAM").is_ok_and(|v| v == "code-gty"),
++            cwd: std::env::current_dir().unwrap_or_default(),
++        }
++    }
++}
++
++/// A failure before anything is sent (exit 1), e.g. an unreadable file.
++#[derive(Debug, PartialEq)]
++pub struct Failure(pub String);
++
++/// The ops' JSON (without `v` and `id`), in the order they are sent, and
++/// notes for stderr.
++#[derive(Debug, PartialEq)]
++pub struct Plan {
++    pub requests: Vec<Map<String, Value>>,
++    pub notes: Vec<String>,
++}
++
++fn op(name: &str) -> Map<String, Value> {
++    let mut m = Map::new();
++    m.insert("op".into(), json!(name));
++    m
++}
++
++/// Turns a command into the requests to send (reading a profile file here,
++/// where the shell runs: D8).
++pub fn plan(cmd: &Command, env: &Env) -> Result<Plan, Failure> {
++    let mut notes = Vec::new();
++    let mut requests = Vec::new();
++    match &cmd.op {
++        Op::Font(change) => match change {
++            FontChange::Show => requests.push(op("font")),
++            FontChange::Set { family, size } => {
++                let mut m = op("font");
++                if let Some(f) = family {
++                    m.insert("family".into(), json!(f));
++                }
++                if let Some(s) = size {
++                    m.insert("size".into(), number(*s));
++                }
++                requests.push(m);
++            }
++            FontChange::Step(n) => {
++                let mut m = op("font");
++                m.insert("step".into(), json!(n));
++                requests.push(m);
++            }
++            FontChange::Reset => {
++                for key in ["font", "size"] {
++                    let mut m = op("unset");
++                    m.insert("key".into(), json!(key));
++                    requests.push(m);
++                }
++            }
++        },
++        Op::Set { key, value } => {
++            let mut m = op("set");
++            m.insert("key".into(), json!(key));
++            m.insert("value".into(), value.clone());
++            requests.push(m);
++        }
++        Op::Get { key } => {
++            let mut m = op("get");
++            if let Some(k) = key {
++                m.insert("key".into(), json!(k));
++            }
++            requests.push(m);
++        }
++        Op::Unset { key, all } => {
++            let mut m = op("unset");
++            if *all {
++                m.insert("all".into(), json!(true));
++            } else if let Some(k) = key {
++                m.insert("key".into(), json!(k));
++            }
++            requests.push(m);
++        }
++        Op::Profile(arg) => {
++            let mut m = op("profile");
++            let spec = match arg {
++                ProfileArg::Show => None,
++                ProfileArg::Clear => Some(String::new()),
++                ProfileArg::Name(n) => Some(name_spec(n)),
++                ProfileArg::File { path, pointer } => {
++                    let abs = absolute(&env.cwd, path);
++                    if cmd.persist.is_some() {
++                        // Saved as a path, so later edits to the file apply; the
++                        // terminal reads it on its own machine (§6.3, D8).
++                        if !abs.is_file() {
++                            return Err(Failure(format!("cannot read {}: no such file", abs.display())));
++                        }
++                        if env.ssh {
++                            notes.push(format!("the terminal reads {} on its own machine, which may not be this one (SSH)", abs.display()));
++                        }
++                        Some(path_spec(&abs, pointer.as_deref()))
++                    } else {
++                        let profile = read_profile(&abs, pointer.as_deref())?;
++                        Some(format!("SETTINGS_INLINE:{}", base64_encode(profile.as_bytes())))
++                    }
++                }
++            };
++            if let Some(s) = spec {
++                m.insert("spec".into(), json!(s));
++            }
++            requests.push(m);
++        }
++    }
++    if let Some(p) = &cmd.persist {
++        for r in requests.iter_mut() {
++            r.insert("persist".into(), p.json());
++        }
++    }
++    Ok(Plan { requests, notes })
++}
++
++/// A size as JSON: whole numbers as integers.
++fn number(n: f64) -> Value {
++    if n.fract() == 0.0 && n.abs() < 1e15 {
++        json!(n as i64)
++    } else {
++        json!(n)
++    }
++}
++
++fn absolute(cwd: &Path, path: &str) -> PathBuf {
++    let p = Path::new(path);
++    let joined = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
++    std::path::absolute(&joined).unwrap_or(joined)
++}
++
++/// `SETTINGS_PATH:<path>` or `SETTINGS_PTR:<path>:<pointer>` (a `:` in the
++/// pointer written `%3A`, §6.2).
++pub fn path_spec(path: &Path, pointer: Option<&str>) -> String {
++    let p = path.to_string_lossy();
++    match pointer {
++        Some(ptr) => format!("SETTINGS_PTR:{p}:{}", ptr.replace(':', "%3A")),
++        None => format!("SETTINGS_PATH:{p}"),
++    }
++}
++
++/// Reads a profile file (JSONC), picks the object at `pointer`, and returns
++/// it as compact JSON.
++pub fn read_profile(path: &Path, pointer: Option<&str>) -> Result<String, Failure> {
++    let shown = path.display();
++    let meta = std::fs::metadata(path).map_err(|e| Failure(format!("cannot read {shown}: {e}")))?;
++    if !meta.is_file() {
++        return Err(Failure(format!("cannot read {shown}: not a file")));
++    }
++    if meta.len() > MAX_PROFILE_FILE {
++        return Err(Failure(format!("{shown} is larger than 1 MiB")));
++    }
++    let bytes = std::fs::read(path).map_err(|e| Failure(format!("cannot read {shown}: {e}")))?;
++    let text = String::from_utf8(bytes).map_err(|_| Failure(format!("{shown} is not UTF-8 text")))?;
++    let doc: Value = serde_json::from_str(&strip_jsonc(&text)).map_err(|e| Failure(format!("{shown} is not JSON: line {}, column {}", e.line(), e.column())))?;
++    let picked = match pointer {
++        None => &doc,
++        Some(ptr) => doc.pointer(ptr).ok_or_else(|| Failure(format!("{shown} has nothing at {ptr}")))?,
++    };
++    if !picked.is_object() {
++        return Err(Failure(match pointer {
++            None => format!("{shown} is not a JSON object"),
++            Some(ptr) => format!("{ptr} in {shown} is not a JSON object"),
++        }));
++    }
++    Ok(picked.to_string())
++}
++
++/// JSONC to JSON: comments become spaces and trailing commas go, outside
++/// strings. A leading byte-order mark is dropped.
++pub fn strip_jsonc(text: &str) -> String {
++    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
++    let b = text.as_bytes();
++    let mut out: Vec<u8> = Vec::with_capacity(b.len());
++    let mut i = 0;
++    let mut in_string = false;
++    while i < b.len() {
++        let c = b[i];
++        if in_string {
++            out.push(c);
++            if c == b'\\' && i + 1 < b.len() {
++                out.push(b[i + 1]);
++                i += 2;
++                continue;
++            }
++            if c == b'"' {
++                in_string = false;
++            }
++            i += 1;
++        } else if c == b'"' {
++            in_string = true;
++            out.push(c);
++            i += 1;
++        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
++            while i < b.len() && b[i] != b'\n' {
++                i += 1;
++            }
++        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
++            i += 2;
++            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
++                i += 1;
++            }
++            i += 2;
++            out.push(b' ');
++        } else {
++            out.push(c);
++            i += 1;
++        }
++    }
++    // Trailing commas: a comma outside a string whose next non-space byte closes.
++    let mut result: Vec<u8> = Vec::with_capacity(out.len());
++    let mut in_string = false;
++    let mut i = 0;
++    while i < out.len() {
++        let c = out[i];
++        if in_string {
++            result.push(c);
++            if c == b'\\' && i + 1 < out.len() {
++                result.push(out[i + 1]);
++                i += 2;
++                continue;
++            }
++            if c == b'"' {
++                in_string = false;
++            }
++        } else if c == b'"' {
++            in_string = true;
++            result.push(c);
++        } else if c == b',' {
++            let next = out[i + 1..].iter().find(|b| !b.is_ascii_whitespace());
++            if !matches!(next, Some(b'}') | Some(b']')) {
++                result.push(c);
++            }
++        } else {
++            result.push(c);
++        }
++        i += 1;
++    }
++    // Only ASCII bytes were removed, so this is still UTF-8.
++    String::from_utf8(result).unwrap_or_default()
++}
++
++// ---- the wire ------------------------------------------------------------------
++
++const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++pub fn base64_encode(data: &[u8]) -> String {
++    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
++    for chunk in data.chunks(3) {
++        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
++        for k in 0..4 {
++            if k <= chunk.len() {
++                out.push(B64[((n >> (18 - 6 * k)) & 63) as usize] as char);
++            } else {
++                out.push('=');
++            }
++        }
++    }
++    out
++}
++
++/// Standard or URL-safe base64; stops at `=`, skips other bytes (as the
++/// terminal's decoder does).
++pub fn base64_decode(text: &str) -> Vec<u8> {
++    let mut out = Vec::with_capacity(text.len() * 3 / 4);
++    let (mut acc, mut bits) = (0u32, 0u32);
++    for c in text.bytes() {
++        let v = match c {
++            b'A'..=b'Z' => c - b'A',
++            b'a'..=b'z' => c - b'a' + 26,
++            b'0'..=b'9' => c - b'0' + 52,
++            b'+' | b'-' => 62,
++            b'/' | b'_' => 63,
++            b'=' => break,
++            _ => continue,
++        };
++        acc = (acc << 6) | u32::from(v);
++        bits += 6;
++        if bits >= 8 {
++            bits -= 8;
++            out.push((acc >> bits) as u8);
++            acc &= (1 << bits) - 1;
++        }
++    }
++    out
++}
++
++/// A random request id.
++pub fn new_id() -> String {
++    let mut b = [0u8; 8];
++    if getrandom::fill(&mut b).is_err() {
++        // Ids only pair replies with requests; the time is unique enough.
++        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
++        b = (t as u64 ^ u64::from(std::process::id())).to_le_bytes();
++    }
++    format!("gty-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
++}
++
++/// The full request: `{"v":1,"id":…,…}`.
++pub fn request_json(id: &str, fields: &Map<String, Value>) -> String {
++    let mut m = fields.clone();
++    m.insert("v".into(), json!(1));
++    m.insert("id".into(), json!(id));
++    Value::Object(m).to_string()
++}
++
++/// `OSC 1337 ; Gty.Ctl=<base64> ST`.
++pub fn encode_request(json: &str) -> Vec<u8> {
++    format!("\x1b]1337;Gty.Ctl={}\x1b\\", base64_encode(json.as_bytes())).into_bytes()
++}
++
++pub const DA1: &[u8] = b"\x1b[c";
++
++/// tmux's passthrough: `DCS tmux; <bytes, ESC doubled> ST` (needs
++/// `set -g allow-passthrough on`).
++pub fn tmux_wrap(bytes: &[u8]) -> Vec<u8> {
++    let mut out = b"\x1bPtmux;".to_vec();
++    for &b in bytes {
++        if b == 0x1b {
++            out.push(0x1b);
++        }
++        out.push(b);
++    }
++    out.extend_from_slice(b"\x1b\\");
++    out
++}
++
++/// What is written to the terminal: each request, then DA1; all wrapped for tmux.
++pub fn outgoing(requests: &[String], tmux: bool) -> Vec<u8> {
++    let mut out = Vec::new();
++    for r in requests {
++        let seq = encode_request(r);
++        out.extend(if tmux { tmux_wrap(&seq) } else { seq });
++    }
++    out.extend(if tmux { tmux_wrap(DA1) } else { DA1.to_vec() });
++    out
++}
++
++/// What the terminal sent back, as it is recognised.
++#[derive(Debug, PartialEq)]
++pub enum Event {
++    /// A `Gty.Ctl=` reply that is a JSON object.
++    Reply(Value),
++    /// DA1's answer (`CSI ? … c`).
++    Da1,
++    /// Ctrl+C typed while waiting (raw mode turns it into a byte).
++    Interrupt,
++}
++
++/// Finds replies in the terminal's input, across reads.
++#[derive(Default)]
++pub struct Scanner {
++    buf: Vec<u8>,
++}
++
++impl Scanner {
++    pub fn push(&mut self, data: &[u8]) -> Vec<Event> {
++        self.buf.extend_from_slice(data);
++        let mut events = Vec::new();
++        let mut i = 0;
++        let b = &self.buf;
++        let keep_from = loop {
++            let Some(off) = b[i..].iter().position(|&c| c == 0x1b || c == 0x03) else { break b.len() };
++            let at = i + off;
++            if b[at] == 0x03 {
++                events.push(Event::Interrupt);
++                i = at + 1;
++                continue;
++            }
++            let Some(&kind) = b.get(at + 1) else { break at };
++            match kind {
++                b']' | b'P' => {
++                    // OSC (ends with BEL or ST) or DCS (ends with ST).
++                    let body = at + 2;
++                    let mut end = None;
++                    let mut j = body;
++                    while j < b.len() {
++                        if kind == b']' && b[j] == 0x07 {
++                            end = Some((j, j + 1));
++                            break;
++                        }
++                        if b[j] == 0x1b {
++                            if j + 1 >= b.len() {
++                                break;
++                            }
++                            if b[j + 1] == b'\\' {
++                                end = Some((j, j + 2));
++                            } else {
++                                // A new sequence: this one was cut short.
++                                end = Some((j, j));
++                            }
++                            break;
++                        }
++                        j += 1;
++                    }
++                    let Some((stop, next)) = end else { break at };
++                    if kind == b']' {
++                        if let Some(v) = b[body..stop].strip_prefix(b"1337;Gty.Ctl=") {
++                            let json = base64_decode(&String::from_utf8_lossy(v));
++                            if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(&json) {
++                                events.push(Event::Reply(value));
++                            }
++                        }
++                    }
++                    i = next;
++                }
++                b'[' => {
++                    // CSI: parameters 0x30–0x3F, intermediates 0x20–0x2F, a final byte.
++                    let mut j = at + 2;
++                    while j < b.len() && (0x20..=0x3f).contains(&b[j]) {
++                        j += 1;
++                    }
++                    if j >= b.len() {
++                        break at;
++                    }
++                    if (0x40..=0x7e).contains(&b[j]) && b[j] == b'c' && b.get(at + 2) == Some(&b'?') {
++                        events.push(Event::Da1);
++                    }
++                    i = if (0x40..=0x7e).contains(&b[j]) { j + 1 } else { j };
++                }
++                0x1b => i = at + 1,
++                _ => i = at + 2,
++            }
++        };
++        self.buf.drain(..keep_from.min(self.buf.len()));
++        if self.buf.len() > MAX_PENDING {
++            self.buf.clear();
++        }
++        events
++    }
++}
++
++// ---- the terminal ---------------------------------------------------------------
++
++/// The controlling terminal, in raw mode until dropped.
++pub trait Tty {
++    fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
++    /// Waits up to `timeout` for input; `Ok(0)` when none came.
++    fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
++}
++
++/// Why no answer could be used.
++#[derive(Debug, PartialEq)]
++pub enum Stop {
++    /// DA1 came back first: another terminal.
++    NotGty,
++    /// Nothing came back at all, DA1 included.
++    NoAnswer,
++    /// Some requests were answered, then DA1, but not all.
++    Partial,
++    Interrupted,
++    Io(String),
++}
++
++/// Sends the requests and DA1, and reads until DA1's answer. Returns the
++/// replies in the order of `ids`.
++pub fn exchange(tty: &mut dyn Tty, ids: &[String], payload: &[u8], wait: Duration) -> Result<Vec<Value>, Stop> {
++    tty.write_all(payload).map_err(|e| Stop::Io(e.to_string()))?;
++    let mut scanner = Scanner::default();
++    let mut replies: HashMap<String, Value> = HashMap::new();
++    let mut deadline = Instant::now() + wait;
++    let mut buf = [0u8; 8192];
++    let mut saw_da1 = false;
++    loop {
++        let now = Instant::now();
++        if now >= deadline {
++            break;
++        }
++        let n = tty.read_timeout(&mut buf, deadline - now).map_err(|e| Stop::Io(e.to_string()))?;
++        if n == 0 {
++            continue;
++        }
++        let mut da1 = false;
++        for ev in scanner.push(&buf[..n]) {
++            match ev {
++                Event::Interrupt => return Err(Stop::Interrupted),
++                Event::Da1 => da1 = true,
++                Event::Reply(v) => {
++                    // Only ours: a late reply to an earlier run is not.
++                    if let Some(id) = v.get("id").and_then(Value::as_str) {
++                        if ids.iter().any(|x| x == id) {
++                            replies.insert(id.to_string(), v);
++                        }
++                    }
++                }
++            }
++        }
++        if da1 {
++            saw_da1 = true;
++            break;
++        }
++        if replies.len() == ids.len() {
++            // Everything is in; DA1's answer follows (read it, so it does not
++            // reach the shell), but not waiting long for it.
++            deadline = deadline.min(Instant::now() + DA1_GRACE);
++        }
++    }
++    if replies.len() == ids.len() {
++        return Ok(ids.iter().map(|id| replies.remove(id).unwrap_or(Value::Null)).collect());
++    }
++    if replies.is_empty() {
++        // DA1 answered (another terminal), or nothing did.
++        return Err(if saw_da1 { Stop::NotGty } else { Stop::NoAnswer });
++    }
++    Err(Stop::Partial)
++}
++
++// ---- output ----------------------------------------------------------------------
++
++/// A value for people: text as it is, the rest as JSON.
++fn show(v: &Value) -> String {
++    match v {
++        Value::String(s) => s.clone(),
++        other => other.to_string(),
++    }
++}
++
++/// The reply without its envelope, for `--json`.
++fn reply_body(v: &Value) -> Value {
++    let mut v = v.clone();
++    if let Value::Object(m) = &mut v {
++        m.remove("v");
++        m.remove("id");
++    }
++    v
++}
++
++/// Prints what the replies say; returns the exit code.
++pub fn report(cmd: &Command, replies: &[Value], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
++    let mut code = EXIT_OK;
++    for r in replies {
++        if r.get("ok") != Some(&Value::Bool(true)) {
++            let message = r.get("message").and_then(Value::as_str).unwrap_or("the terminal refused the request");
++            let error = r.get("error").and_then(Value::as_str).unwrap_or("error");
++            let _ = writeln!(err, "gty: {message} ({error})");
++            code = EXIT_FAILED;
++        }
++    }
++    if cmd.json {
++        for r in replies {
++            let _ = writeln!(out, "{}", reply_body(r));
++        }
++        return code;
++    }
++    if code != EXIT_OK {
++        return code;
++    }
++    let Some(last) = replies.last() else { return code };
++    match &cmd.op {
++        Op::Get { key: Some(_) } => {
++            let _ = writeln!(out, "{}", show(last.get("value").unwrap_or(&Value::Null)));
++        }
++        Op::Get { key: None } => {
++            if let Some(values) = last.get("values").and_then(Value::as_array) {
++                let width = values.iter().filter_map(|v| v.get("short").and_then(Value::as_str)).map(str::len).max().unwrap_or(0);
++                for v in values {
++                    let short = v.get("short").and_then(Value::as_str).unwrap_or("?");
++                    let layer = v.get("layer").and_then(Value::as_str).unwrap_or("");
++                    let _ = writeln!(out, "{short:width$}  {}  ({layer})", show(v.get("value").unwrap_or(&Value::Null)));
++                }
++            }
++        }
++        Op::Font(FontChange::Show) => {
++            let field = |k: &str| show(last.get(k).unwrap_or(&Value::Null));
++            let _ = writeln!(out, "font  {}  ({})", field("family"), field("familyLayer"));
++            let _ = writeln!(out, "size  {}  ({})", field("size"), field("sizeLayer"));
++        }
++        Op::Profile(ProfileArg::Show) => {
++            let spec = last.get("spec").and_then(Value::as_str).unwrap_or("");
++            let _ = writeln!(out, "active: {}", if spec.is_empty() { "none (settings)" } else { spec });
++            let names: Vec<String> = last.get("names").and_then(Value::as_array).map(|a| a.iter().map(show).collect()).unwrap_or_default();
++            let _ = writeln!(out, "defined: {}", if names.is_empty() { "none".to_string() } else { names.join(", ") });
++        }
++        Op::Profile(_) => {
++            let ignored: Vec<String> = last.get("ignored").and_then(Value::as_array).map(|a| a.iter().map(show).collect()).unwrap_or_default();
++            if !ignored.is_empty() {
++                let more = last.get("ignoredMore").and_then(Value::as_u64).map(|n| format!(" and {n} more")).unwrap_or_default();
++                let _ = writeln!(err, "gty: not applied (a tab cannot change these): {}{more}", ignored.join(", "));
++            }
++        }
++        _ => {}
++    }
++    code
++}
++
++// ---- running ---------------------------------------------------------------------
++
++/// `gty <word> …` with the process's terminal and environment. `args` starts
++/// with the word. Returns the exit code.
++pub fn main(args: &[String]) -> i32 {
++    let env = Env::from_process();
++    let stdout = io::stdout();
++    let stderr = io::stderr();
++    run(args, &env, &mut || sys::open_controlling(), &mut stdout.lock(), &mut stderr.lock())
++}
++
++/// [`main`] with its inputs given: `open` opens the terminal in raw mode.
++pub fn run(args: &[String], env: &Env, open: &mut dyn FnMut() -> io::Result<Box<dyn Tty>>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
++    if args.first().is_none_or(|w| !is_word(w)) {
++        if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
++            let _ = writeln!(out, "{USAGE}");
++            return EXIT_OK;
++        }
++        let _ = writeln!(
++            err,
++            "gty: the gty app is not installed here; this gty is the terminal control command: gty font, set, get, unset or profile (gty --help)"
++        );
++        return EXIT_USAGE;
++    }
++    let cmd = match parse(args) {
++        Ok(c) => c,
++        Err(ParseError::Help) => {
++            let _ = writeln!(out, "{USAGE}");
++            return EXIT_OK;
++        }
++        Err(ParseError::Usage(m)) => {
++            let _ = writeln!(err, "gty: {m}\n{USAGE}");
++            return EXIT_USAGE;
++        }
++    };
++    if env.screen {
++        let _ = writeln!(err, "gty: GNU screen is not supported (it does not pass gty's requests to the terminal); run gty outside screen, or use tmux");
++        return EXIT_NOT_GTY;
++    }
++    let plan = match plan(&cmd, env) {
++        Ok(p) => p,
++        Err(Failure(m)) => {
++            let _ = writeln!(err, "gty: {m}");
++            return EXIT_FAILED;
++        }
++    };
++    for n in &plan.notes {
++        let _ = writeln!(err, "gty: note: {n}");
++    }
++    let ids: Vec<String> = plan.requests.iter().map(|_| new_id()).collect();
++    let jsons: Vec<String> = ids.iter().zip(&plan.requests).map(|(id, r)| request_json(id, r)).collect();
++    if jsons.iter().any(|j| base64_encode(j.as_bytes()).len() > MAX_REQUEST) {
++        let _ = writeln!(err, "gty: the request is too large to send through the terminal (over 1 MB)");
++        return EXIT_FAILED;
++    }
++    let waits = cmd.persist.is_some() || matches!(cmd.op, Op::Profile(ref p) if *p != ProfileArg::Show);
++    let wait = if waits { WAIT_LONG } else { WAIT_SHORT };
++
++    let mut tty = match open() {
++        Ok(t) => t,
++        Err(e) => {
++            let _ = writeln!(err, "gty: no terminal to talk to ({e}); gty changes the terminal it runs in, through /dev/tty");
++            return EXIT_NOT_GTY;
++        }
++    };
++    let result = exchange(tty.as_mut(), &ids, &outgoing(&jsons, env.tmux), wait);
++    // Out of raw mode before printing.
++    drop(tty);
++    match result {
++        Ok(replies) => report(&cmd, &replies, out, err),
++        Err(stop) => {
++            let tmux = if env.tmux { " Inside tmux, gty needs `set -g allow-passthrough on`." } else { "" };
++            let (code, message) = match stop {
++                Stop::NotGty => (EXIT_NOT_GTY, format!("not a code-gty terminal (it answered without gty's reply).{tmux}")),
++                Stop::NoAnswer if env.gty_shell => (EXIT_NOT_GTY, format!("no answer from the terminal: no window shows this terminal (a detached session), or it is not code-gty.{tmux}")),
++                Stop::NoAnswer => (EXIT_NOT_GTY, format!("no answer from the terminal: not a code-gty terminal.{tmux}")),
++                Stop::Partial => (EXIT_FAILED, "the terminal did not answer every request".to_string()),
++                Stop::Interrupted => (EXIT_INTERRUPTED, "interrupted".to_string()),
++                Stop::Io(e) => (EXIT_NOT_GTY, format!("cannot talk to the terminal: {e}")),
++            };
++            let _ = writeln!(err, "gty: {message}");
++            code
++        }
++    }
++}
++
++#[cfg(unix)]
++pub mod sys {
++    //! The controlling terminal on Unix: `/dev/tty`, termios raw mode, and the
++    //! saved mode restored on every exit (drop, Ctrl+C, signals).
++
++    use super::Tty;
++    use std::fs::{File, OpenOptions};
++    use std::io::{self, Read, Write};
++    use std::os::fd::AsRawFd;
++    use std::os::unix::fs::OpenOptionsExt;
++    use std::path::Path;
++    use std::sync::OnceLock;
++    use std::time::Duration;
++
++    pub struct UnixTty {
++        file: File,
++        saved: libc::termios,
++    }
++
++    /// What the signal handler restores.
++    static SAVED: OnceLock<(i32, libc::termios)> = OnceLock::new();
++
++    extern "C" fn on_signal(sig: libc::c_int) {
++        if let Some((fd, t)) = SAVED.get() {
++            // SAFETY: tcsetattr and _exit are async-signal-safe.
++            unsafe {
++                libc::tcsetattr(*fd, libc::TCSANOW, t);
++                libc::_exit(128 + sig);
++            }
++        }
++        // SAFETY: as above.
++        unsafe { libc::_exit(128 + sig) }
++    }
++
++    /// Opens a terminal device and puts it in raw mode (no echo, no line
++    /// editing, no signals from keys: Ctrl+C arrives as a byte).
++    pub fn open_raw(path: &Path) -> io::Result<UnixTty> {
++        let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC).open(path)?;
++        let fd = file.as_raw_fd();
++        // SAFETY: termios is plain data; tcgetattr fills it.
++        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
++        // SAFETY: fd is open for the lifetime of `file`.
++        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let mut raw = saved;
++        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ECHONL | libc::ISIG | libc::IEXTEN);
++        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR | libc::ISTRIP);
++        raw.c_cc[libc::VMIN] = 1;
++        raw.c_cc[libc::VTIME] = 0;
++        // SAFETY: as above.
++        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(UnixTty { file, saved })
++    }
++
++    /// The process's controlling terminal, with the signal handlers that put
++    /// it back if the process is killed while waiting.
++    pub fn open_controlling() -> io::Result<Box<dyn Tty>> {
++        let tty = open_raw(Path::new("/dev/tty"))?;
++        let _ = SAVED.set((tty.file.as_raw_fd(), tty.saved));
++        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
++            // SAFETY: installs a handler that only calls async-signal-safe functions.
++            unsafe {
++                let mut sa: libc::sigaction = std::mem::zeroed();
++                sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
++                libc::sigemptyset(&mut sa.sa_mask);
++                libc::sigaction(sig, &sa, std::ptr::null_mut());
++            }
++        }
++        Ok(Box::new(tty))
++    }
++
++    impl Tty for UnixTty {
++        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
++            self.file.write_all(data)?;
++            self.file.flush()
++        }
++
++        fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
++            let mut pfd = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
++            let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
++            // SAFETY: one valid pollfd.
++            let n = unsafe { libc::poll(&mut pfd, 1, ms) };
++            if n < 0 {
++                let e = io::Error::last_os_error();
++                return if e.kind() == io::ErrorKind::Interrupted { Ok(0) } else { Err(e) };
++            }
++            if n == 0 {
++                return Ok(0);
++            }
++            match self.file.read(buf) {
++                Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the terminal closed")),
++                Ok(n) => Ok(n),
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
++                Err(e) => Err(e),
++            }
++        }
++    }
++
++    impl Drop for UnixTty {
++        fn drop(&mut self) {
++            // SAFETY: the fd is still open (the file drops after this).
++            unsafe { libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, &self.saved) };
++        }
++    }
++}
++
++#[cfg(windows)]
++pub mod sys {
++    //! The console on Windows: `CONIN$`/`CONOUT$` (the app attaches to its
++    //! parent's console first), with virtual-terminal input and output, and
++    //! line input, echo and Ctrl+C processing off until dropped.
++
++    use super::Tty;
++    use std::ffi::c_void;
++    use std::fs::{File, OpenOptions};
++    use std::io::{self, Read, Write};
++    use std::os::windows::io::AsRawHandle;
++    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
++    use std::time::Duration;
++
++    extern "system" {
++        fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
++        fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
++    }
++    const ENABLE_PROCESSED_INPUT: u32 = 0x1;
++    const ENABLE_LINE_INPUT: u32 = 0x2;
++    const ENABLE_ECHO_INPUT: u32 = 0x4;
++    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
++    const ENABLE_PROCESSED_OUTPUT: u32 = 0x1;
++    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x4;
++
++    pub struct ConsoleTty {
++        input: File,
++        output: File,
++        saved_in: u32,
++        saved_out: u32,
++        rx: Receiver<io::Result<Vec<u8>>>,
++    }
++
++    fn mode(f: &File) -> io::Result<u32> {
++        let mut m = 0u32;
++        // SAFETY: a console handle owned by `f`.
++        if unsafe { GetConsoleMode(f.as_raw_handle(), &mut m) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(m)
++    }
++
++    fn set_mode(f: &File, m: u32) -> io::Result<()> {
++        // SAFETY: as above.
++        if unsafe { SetConsoleMode(f.as_raw_handle(), m) } == 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    pub fn open_controlling() -> io::Result<Box<dyn Tty>> {
++        let input = OpenOptions::new().read(true).write(true).open("CONIN$")?;
++        let output = OpenOptions::new().read(true).write(true).open("CONOUT$")?;
++        let saved_in = mode(&input)?;
++        let saved_out = mode(&output)?;
++        set_mode(&input, (saved_in & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
++        if let Err(e) = set_mode(&output, saved_out | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING) {
++            let _ = set_mode(&input, saved_in);
++            return Err(e);
++        }
++        // Console reads cannot time out: a thread reads, and the caller waits on it.
++        let (tx, rx) = mpsc::channel();
++        let mut reader = input.try_clone()?;
++        std::thread::spawn(move || {
++            let mut buf = [0u8; 4096];
++            loop {
++                let r = reader.read(&mut buf).map(|n| buf[..n].to_vec());
++                let stop = r.is_err();
++                if tx.send(r).is_err() || stop {
++                    break;
++                }
++            }
++        });
++        Ok(Box::new(ConsoleTty { input, output, saved_in, saved_out, rx }))
++    }
++
++    impl Tty for ConsoleTty {
++        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
++            self.output.write_all(data)?;
++            self.output.flush()
++        }
++
++        fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
++            match self.rx.recv_timeout(timeout) {
++                Ok(Ok(data)) => {
++                    let n = data.len().min(buf.len());
++                    buf[..n].copy_from_slice(&data[..n]);
++                    Ok(n)
++                }
++                Ok(Err(e)) => Err(e),
++                Err(RecvTimeoutError::Timeout) => Ok(0),
++                Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the console closed")),
++            }
++        }
++    }
++
++    impl Drop for ConsoleTty {
++        fn drop(&mut self) {
++            let _ = set_mode(&self.input, self.saved_in);
++            let _ = set_mode(&self.output, self.saved_out);
++        }
++    }
++}
++
++#[cfg(not(any(unix, windows)))]
++pub mod sys {
++    use super::Tty;
++    use std::io;
++
++    pub fn open_controlling() -> io::Result<Box<dyn Tty>> {
++        Err(io::Error::new(io::ErrorKind::Unsupported, "no terminal support on this system"))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn args(a: &[&str]) -> Vec<String> {
++        a.iter().map(|s| s.to_string()).collect()
++    }
++
++    fn cmd(a: &[&str]) -> Command {
++        parse(&args(a)).unwrap_or_else(|e| panic!("{a:?}: {e:?}"))
++    }
++
++    fn usage_error(a: &[&str]) {
++        match parse(&args(a)) {
++            Err(ParseError::Usage(_)) => {}
++            other => panic!("{a:?} should be a usage error, got {other:?}"),
++        }
++    }
++
++    fn plain(op: Op) -> Command {
++        Command { op, persist: None, json: false }
++    }
++
++    #[test]
++    fn parses_every_font_form() {
++        assert_eq!(cmd(&["font"]), plain(Op::Font(FontChange::Show)));
++        assert_eq!(
++            cmd(&["font", "JetBrains Mono"]),
++            plain(Op::Font(FontChange::Set { family: Some("'JetBrains Mono', monospace".into()), size: None }))
++        );
++        assert_eq!(
++            cmd(&["font", "Fira Code", "--size", "14"]),
++            plain(Op::Font(FontChange::Set { family: Some("'Fira Code', monospace".into()), size: Some(14.0) }))
++        );
++        assert_eq!(cmd(&["font", "--size=13.5"]), plain(Op::Font(FontChange::Set { family: None, size: Some(13.5) })));
++        assert_eq!(cmd(&["font", "--bigger"]), plain(Op::Font(FontChange::Step(1))));
++        assert_eq!(cmd(&["font", "--bigger", "3"]), plain(Op::Font(FontChange::Step(3))));
++        assert_eq!(cmd(&["font", "--smaller"]), plain(Op::Font(FontChange::Step(-1))));
++        assert_eq!(cmd(&["font", "--smaller=2"]), plain(Op::Font(FontChange::Step(-2))));
++        assert_eq!(cmd(&["font", "--reset"]), plain(Op::Font(FontChange::Reset)));
++        // A CSS list and a generic family go as they are.
++        assert_eq!(
++            cmd(&["font", "'A B', monospace"]),
++            plain(Op::Font(FontChange::Set { family: Some("'A B', monospace".into()), size: None }))
++        );
++        assert_eq!(cmd(&["font", "monospace"]), plain(Op::Font(FontChange::Set { family: Some("monospace".into()), size: None })));
++        assert_eq!(css_family("It's"), "'It\\'s', monospace");
++    }
++
++    #[test]
++    fn parses_set_get_unset() {
++        assert_eq!(cmd(&["set", "size", "18"]), plain(Op::Set { key: "size".into(), value: json!(18) }));
++        assert_eq!(cmd(&["set", "cursorBlinking", "true"]), plain(Op::Set { key: "cursorBlinking".into(), value: json!(true) }));
++        assert_eq!(cmd(&["set", "cursorStyle", "block"]), plain(Op::Set { key: "cursorStyle".into(), value: json!("block") }));
++        assert_eq!(cmd(&["set", "letterSpacing", "-1"]), plain(Op::Set { key: "letterSpacing".into(), value: json!(-1) }));
++        assert_eq!(
++            cmd(&["set", "colors", r##"{"background":"#000000"}"##]),
++            plain(Op::Set { key: "colors".into(), value: json!({"background": "#000000"}) })
++        );
++        assert_eq!(
++            cmd(&["set", "font", "'JetBrainsMono Nerd Font Mono', monospace"]),
++            plain(Op::Set { key: "font".into(), value: json!("'JetBrainsMono Nerd Font Mono', monospace") })
++        );
++        assert_eq!(cmd(&["get"]), plain(Op::Get { key: None }));
++        assert_eq!(cmd(&["get", "size"]), plain(Op::Get { key: Some("size".into()) }));
++        assert_eq!(cmd(&["get", "--json"]), Command { op: Op::Get { key: None }, persist: None, json: true });
++        assert_eq!(cmd(&["get", "size", "--json"]), Command { op: Op::Get { key: Some("size".into()) }, persist: None, json: true });
++        assert_eq!(cmd(&["unset", "size"]), plain(Op::Unset { key: Some("size".into()), all: false }));
++        assert_eq!(cmd(&["unset", "--all"]), plain(Op::Unset { key: None, all: true }));
++        // `--` ends the options.
++        assert_eq!(cmd(&["set", "--", "font", "--x"]), plain(Op::Set { key: "font".into(), value: json!("--x") }));
++    }
++
++    #[test]
++    fn parses_profile_forms() {
++        assert_eq!(cmd(&["profile"]), plain(Op::Profile(ProfileArg::Show)));
++        assert_eq!(cmd(&["profile", "Presenter"]), plain(Op::Profile(ProfileArg::Name("Presenter".into()))));
++        assert_eq!(cmd(&["profile", "--clear"]), plain(Op::Profile(ProfileArg::Clear)));
++        assert_eq!(cmd(&["profile", "--name", "./x"]), plain(Op::Profile(ProfileArg::Name("./x".into()))));
++        assert_eq!(cmd(&["profile", "./work.json"]), plain(Op::Profile(ProfileArg::File { path: "./work.json".into(), pointer: None })));
++        assert_eq!(
++            cmd(&["profile", "/t/team.json#/gty/presenter"]),
++            plain(Op::Profile(ProfileArg::File { path: "/t/team.json".into(), pointer: Some("/gty/presenter".into()) }))
++        );
++        // A file in the current directory, told apart by existing.
++        let exists = |p: &str| p == "work.json";
++        assert_eq!(profile_arg("work.json", exists), ProfileArg::File { path: "work.json".into(), pointer: None });
++        assert_eq!(profile_arg("work.json#/a~1b", exists), ProfileArg::File { path: "work.json".into(), pointer: Some("/a~1b".into()) });
++        assert_eq!(profile_arg("Light", exists), ProfileArg::Name("Light".into()));
++        // A `/` makes it a path (§8.1); `--name` is the way to say otherwise.
++        assert_eq!(profile_arg("Odd#/name", exists), ProfileArg::File { path: "Odd#/name".into(), pointer: None });
++        // The pointer splits at the last `#/`.
++        assert_eq!(profile_arg("/a#/b.json#/c", |_| false), ProfileArg::File { path: "/a#/b.json".into(), pointer: Some("/c".into()) });
++        // Names that look like a spec prefix are escaped.
++        assert_eq!(name_spec("Presenter"), "Presenter");
++        assert_eq!(name_spec("WORK:late"), "NAME:WORK:late");
++        assert_eq!(name_spec("Work:late"), "Work:late");
++    }
++
++    #[test]
++    fn parses_persist() {
++        let p = |a: &[&str]| cmd(a).persist;
++        assert_eq!(p(&["font", "X", "--persist"]), Some(Persist::Auto));
++        assert_eq!(p(&["set", "size", "14", "--persist=user"]), Some(Persist::User));
++        assert_eq!(p(&["unset", "size", "--persist=workspace"]), Some(Persist::Workspace));
++        assert_eq!(p(&["profile", "Light", "--persist"]), Some(Persist::Auto));
++        assert_eq!(p(&["font", "--reset", "--persist"]), Some(Persist::Auto));
++        assert_eq!(p(&["profile", "--clear", "--persist"]), Some(Persist::Auto));
++    }
++
++    #[test]
++    fn usage_errors() {
++        for a in [
++            &["nope"][..],
++            &["font", "A", "B"],
++            &["font", ""],
++            &["font", "--size"],
++            &["font", "--size", "big"],
++            &["font", "--size", "0"],
++            &["font", "--bigger", "--smaller"],
++            &["font", "--bigger=0"],
++            &["font", "--bigger=67"],
++            &["font", "X", "--reset"],
++            &["font", "--size", "12", "--bigger"],
++            &["font", "--all"],
++            &["set"],
++            &["set", "size"],
++            &["set", "size", "1", "2"],
++            &["set", "", "1"],
++            &["get", "a", "b"],
++            &["get", "--persist"],
++            &["font", "--persist"],
++            &["profile", "--persist"],
++            &["unset"],
++            &["unset", "size", "--all"],
++            &["unset", "--all=yes"],
++            &["profile", "a", "b"],
++            &["profile", "a", "--clear"],
++            &["profile", "--name"],
++            &["profile", "--name", ""],
++            &["profile", ""],
++            &["set", "size", "1", "--persist=global"],
++            &["get", "--bogus"],
++        ] {
++            usage_error(a);
++        }
++        assert_eq!(parse(&args(&["get", "--help"])), Err(ParseError::Help));
++    }
++
++    #[test]
++    fn exits_2_on_usage_errors_and_for_other_words() {
++        let mut never = || -> io::Result<Box<dyn Tty>> { panic!("no terminal for a usage error") };
++        let (mut out, mut err) = (Vec::new(), Vec::new());
++        assert_eq!(run(&args(&["font", "--size"]), &Env::default(), &mut never, &mut out, &mut err), EXIT_USAGE);
++        assert!(String::from_utf8_lossy(&err).contains("usage: gty font"));
++        let mut err = Vec::new();
++        assert_eq!(run(&args(&["--attach"]), &Env::default(), &mut never, &mut out, &mut err), EXIT_USAGE);
++        assert!(String::from_utf8_lossy(&err).contains("the gty app is not installed"));
++        assert_eq!(run(&[], &Env::default(), &mut never, &mut out, &mut Vec::new()), EXIT_USAGE);
++        let mut out = Vec::new();
++        assert_eq!(run(&args(&["--help"]), &Env::default(), &mut never, &mut out, &mut Vec::new()), EXIT_OK);
++        assert!(String::from_utf8_lossy(&out).contains("gty profile"));
++        // GNU screen: refused before anything is sent.
++        let screen = Env { screen: true, ..Env::default() };
++        assert_eq!(run(&args(&["get"]), &screen, &mut never, &mut Vec::new(), &mut Vec::new()), EXIT_NOT_GTY);
++        // No terminal.
++        let mut none = || -> io::Result<Box<dyn Tty>> { Err(io::Error::new(io::ErrorKind::NotFound, "no tty")) };
++        let mut err = Vec::new();
++        assert_eq!(run(&args(&["get"]), &Env::default(), &mut none, &mut Vec::new(), &mut err), EXIT_NOT_GTY);
++        assert!(String::from_utf8_lossy(&err).contains("no terminal"));
++    }
++
++    fn requests(a: &[&str]) -> Vec<Value> {
++        plan(&cmd(a), &Env::default()).unwrap().requests.into_iter().map(Value::Object).collect()
++    }
++
++    #[test]
++    fn builds_the_requests() {
++        assert_eq!(requests(&["font"]), [json!({"op": "font"})]);
++        assert_eq!(requests(&["font", "X", "--size", "14"]), [json!({"op": "font", "family": "'X', monospace", "size": 14})]);
++        assert_eq!(requests(&["font", "--size", "13.5"]), [json!({"op": "font", "size": 13.5})]);
++        assert_eq!(requests(&["font", "--smaller", "2"]), [json!({"op": "font", "step": -2})]);
++        assert_eq!(requests(&["font", "--reset"]), [json!({"op": "unset", "key": "font"}), json!({"op": "unset", "key": "size"})]);
++        assert_eq!(requests(&["set", "size", "18", "--persist"]), [json!({"op": "set", "key": "size", "value": 18, "persist": true})]);
++        assert_eq!(requests(&["get"]), [json!({"op": "get"})]);
++        assert_eq!(requests(&["unset", "--all", "--persist=user"]), [json!({"op": "unset", "all": true, "persist": "user"})]);
++        assert_eq!(requests(&["profile"]), [json!({"op": "profile"})]);
++        assert_eq!(requests(&["profile", "--clear"]), [json!({"op": "profile", "spec": ""})]);
++        assert_eq!(requests(&["profile", "FOO:bar"]), [json!({"op": "profile", "spec": "NAME:FOO:bar"})]);
++        let full: Value = serde_json::from_str(&request_json("abc", &plan(&cmd(&["get", "size"]), &Env::default()).unwrap().requests[0])).unwrap();
++        assert_eq!(full, json!({"v": 1, "id": "abc", "op": "get", "key": "size"}));
++        assert!(new_id().starts_with("gty-") && new_id() != new_id());
++    }
++
++    fn temp_dir(name: &str) -> PathBuf {
++        let d = std::env::temp_dir().join(format!("gty-ctl-test-{}-{name}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    #[test]
++    fn profile_files_are_read_here_and_sent_inline() {
++        let dir = temp_dir("profile");
++        std::fs::write(
++            dir.join("team.json"),
++            "\u{feff}// team\n{ \"gty\": { /* the talk */ \"presenter\": { \"codeGty.fontSize\": 22, \"x\": \"a // b, }\", }, },\n \"a:b\": {\"k\": 1} }",
++        )
++        .unwrap();
++        let env = Env { cwd: dir.clone(), ..Env::default() };
++        let spec = |a: &[&str]| -> Result<String, Failure> {
++            let p = plan(&cmd(a), &env)?;
++            Ok(p.requests[0]["spec"].as_str().unwrap().to_string())
++        };
++        let inline = spec(&["profile", "./team.json#/gty/presenter"]).unwrap();
++        let json = base64_decode(inline.strip_prefix("SETTINGS_INLINE:").unwrap());
++        assert_eq!(serde_json::from_slice::<Value>(&json).unwrap(), json!({"codeGty.fontSize": 22, "x": "a // b, }"}));
++        // With --persist, the absolute path (and pointer, `:` as %3A) is sent instead.
++        let abs = dir.join("team.json");
++        assert_eq!(spec(&["profile", "./team.json", "--persist"]).unwrap(), format!("SETTINGS_PATH:{}", abs.display()));
++        assert_eq!(spec(&["profile", "./team.json#/a:b", "--persist"]).unwrap(), format!("SETTINGS_PTR:{}:/a%3Ab", abs.display()));
++        let ssh = Env { ssh: true, ..env.clone() };
++        assert_eq!(plan(&cmd(&["profile", "./team.json", "--persist"]), &ssh).unwrap().notes.len(), 1);
++        // Failures before anything is sent.
++        assert!(spec(&["profile", "./missing.json"]).unwrap_err().0.contains("cannot read"));
++        assert!(spec(&["profile", "./missing.json", "--persist"]).is_err());
++        assert!(spec(&["profile", "./team.json#/nope"]).unwrap_err().0.contains("nothing at /nope"));
++        assert!(spec(&["profile", "./team.json#/gty/presenter/codeGty.fontSize"]).unwrap_err().0.contains("not a JSON object"));
++        std::fs::write(dir.join("bad.json"), "{ nope").unwrap();
++        assert!(spec(&["profile", "./bad.json"]).unwrap_err().0.contains("not JSON"));
++        std::fs::write(dir.join("big.json"), vec![b' '; 1024 * 1024 + 1]).unwrap();
++        assert!(spec(&["profile", "./big.json"]).unwrap_err().0.contains("larger than 1 MiB"));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn jsonc_and_base64() {
++        assert_eq!(strip_jsonc("[1, 2, /* c */ ]"), "[1, 2   ]");
++        let v: Value = serde_json::from_str(&strip_jsonc("{\"a\": [1,2,], // x\n \"b\": \"//\\\"/*\",}")).unwrap();
++        assert_eq!(v, json!({"a": [1, 2], "b": "//\"/*"}));
++        for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar", "é✓"] {
++            assert_eq!(base64_decode(&base64_encode(s.as_bytes())), s.as_bytes());
++        }
++        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
++        assert_eq!(base64_encode(b"fo"), "Zm8=");
++        assert_eq!(base64_decode("Zm8"), b"fo");
++        assert_eq!(base64_decode("_-8="), base64_decode("/+8="));
++    }
++
++    #[test]
++    fn wraps_for_tmux_byte_for_byte() {
++        let req = r#"{"id":"x","op":"get","v":1}"#;
++        let seq = encode_request(req);
++        assert_eq!(seq, format!("\x1b]1337;Gty.Ctl={}\x1b\\", base64_encode(req.as_bytes())).into_bytes());
++        assert_eq!(tmux_wrap(DA1), b"\x1bPtmux;\x1b\x1b[c\x1b\\");
++        let b64 = base64_encode(req.as_bytes());
++        let expected = format!("\x1bPtmux;\x1b\x1b]1337;Gty.Ctl={b64}\x1b\x1b\\\x1b\\\x1bPtmux;\x1b\x1b[c\x1b\\");
++        assert_eq!(outgoing(&[req.to_string()], true), expected.into_bytes());
++        assert_eq!(outgoing(&[req.to_string()], false), [seq, DA1.to_vec()].concat());
++    }
++
++    fn reply(json: &str, bel: bool) -> Vec<u8> {
++        format!("\x1b]1337;Gty.Ctl={}{}", base64_encode(json.as_bytes()), if bel { "\x07" } else { "\x1b\\" }).into_bytes()
++    }
++
++    #[test]
++    fn scans_replies_across_reads() {
++        let mut all = b"typed\x1b\x1b[?1;2R".to_vec();
++        all.extend(reply(r#"{"v":1,"id":"a","ok":true}"#, false));
++        all.extend(b"\x1b]11;rgb:0/0/0\x07");
++        all.extend(reply(r#"{"v":1,"id":"b","ok":false,"error":"badValue","message":"m"}"#, true));
++        all.extend(reply("not json", true));
++        all.extend(b"\x1b[?62;4;22;52c");
++        // Byte by byte gives the same events as all at once.
++        let mut one = Scanner::default();
++        let whole = one.push(&all);
++        let mut s = Scanner::default();
++        let split: Vec<Event> = all.iter().flat_map(|b| s.push(&[*b])).collect();
++        assert_eq!(whole, split);
++        assert_eq!(
++            whole,
++            [
++                Event::Reply(json!({"v": 1, "id": "a", "ok": true})),
++                Event::Reply(json!({"v": 1, "id": "b", "ok": false, "error": "badValue", "message": "m"})),
++                Event::Da1,
++            ]
++        );
++        // Ctrl+C typed while waiting.
++        assert_eq!(Scanner::default().push(b"\x03"), [Event::Interrupt]);
++        // Another terminal's DA1 only; CSI that is not DA1 is skipped.
++        assert_eq!(Scanner::default().push(b"\x1b[0n\x1b[?1;2c"), [Event::Da1]);
++        assert_eq!(Scanner::default().push(b"\x1b[>1;10;0c"), []);
++    }
++
++    /// A fake terminal for `exchange`: replies with what `answer` gives for
++    /// the bytes written.
++    struct Fake {
++        input: Vec<u8>,
++        written: Vec<u8>,
++        answer: fn(&[u8]) -> Vec<u8>,
++    }
++
++    impl Tty for Fake {
++        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
++            self.written.extend_from_slice(data);
++            self.input.extend((self.answer)(data));
++            Ok(())
++        }
++        fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
++            if self.input.is_empty() {
++                std::thread::sleep(timeout.min(Duration::from_millis(5)));
++                return Ok(0);
++            }
++            let n = self.input.len().min(buf.len()).min(7);
++            buf[..n].copy_from_slice(&self.input[..n]);
++            self.input.drain(..n);
++            Ok(n)
++        }
++    }
++
++    #[test]
++    fn exchange_outcomes() {
++        let ids = vec!["a".to_string()];
++        let mut gty = Fake { input: vec![], written: vec![], answer: |_| [reply(r#"{"v":1,"id":"old","ok":true}"#, false), reply(r#"{"v":1,"id":"a","ok":true}"#, false), b"\x1b[?62c".to_vec()].concat() };
++        assert_eq!(exchange(&mut gty, &ids, b"req", WAIT_SHORT), Ok(vec![json!({"v": 1, "id": "a", "ok": true})]));
++        assert_eq!(gty.written, b"req");
++        let mut other = Fake { input: vec![], written: vec![], answer: |_| b"\x1b[?1;2c".to_vec() };
++        assert_eq!(exchange(&mut other, &ids, b"req", WAIT_SHORT), Err(Stop::NotGty));
++        let mut silent = Fake { input: vec![], written: vec![], answer: |_| vec![] };
++        assert_eq!(exchange(&mut silent, &ids, b"req", Duration::from_millis(50)), Err(Stop::NoAnswer));
++        let mut ctrl_c = Fake { input: vec![], written: vec![], answer: |_| b"\x03".to_vec() };
++        assert_eq!(exchange(&mut ctrl_c, &ids, b"req", WAIT_SHORT), Err(Stop::Interrupted));
++        // Every reply in but no DA1: done after a short grace, not the whole wait.
++        let mut no_da1 = Fake { input: vec![], written: vec![], answer: |_| reply(r#"{"v":1,"id":"a","ok":true}"#, true) };
++        let t = Instant::now();
++        assert!(exchange(&mut no_da1, &ids, b"req", WAIT_LONG).is_ok());
++        assert!(t.elapsed() < Duration::from_secs(2));
++        let two = vec!["a".to_string(), "b".to_string()];
++        let mut partial = Fake { input: vec![], written: vec![], answer: |_| [reply(r#"{"v":1,"id":"a","ok":true}"#, true), b"\x1b[?62c".to_vec()].concat() };
++        assert_eq!(exchange(&mut partial, &two, b"req", WAIT_SHORT), Err(Stop::Partial));
++    }
++
++    fn report_of(a: &[&str], replies: &[Value]) -> (i32, String, String) {
++        let (mut out, mut err) = (Vec::new(), Vec::new());
++        let code = report(&cmd(a), replies, &mut out, &mut err);
++        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
++    }
++
++    #[test]
++    fn reports_replies() {
++        let r = report_of(&["get", "size"], &[json!({"v":1,"id":"a","ok":true,"key":"codeGty.fontSize","short":"size","value":13,"layer":"settings"})]);
++        assert_eq!(r, (0, "13\n".into(), "".into()));
++        let r = report_of(&["get", "size", "--json"], &[json!({"v":1,"id":"a","ok":true,"value":13})]);
++        assert_eq!(r, (0, "{\"ok\":true,\"value\":13}\n".into(), "".into()));
++        let r = report_of(&["get"], &[json!({"v":1,"id":"a","ok":true,"values":[{"short":"font","value":"'X', monospace","layer":"override"},{"short":"size","value":13,"layer":"default"}]})]);
++        assert_eq!(r.1, "font  'X', monospace  (override)\nsize  13  (default)\n");
++        let r = report_of(&["font"], &[json!({"v":1,"id":"a","ok":true,"family":"X","size":13,"familyLayer":"settings","sizeLayer":"override"})]);
++        assert_eq!(r.1, "font  X  (settings)\nsize  13  (override)\n");
++        let r = report_of(&["profile"], &[json!({"v":1,"id":"a","ok":true,"spec":"","names":["Light","Presenter"]})]);
++        assert_eq!(r.1, "active: none (settings)\ndefined: Light, Presenter\n");
++        let r = report_of(&["profile", "Light"], &[json!({"v":1,"id":"a","ok":true,"spec":"Light","ignored":["codeGty.env"]})]);
++        assert_eq!((r.0, r.1.as_str()), (0, ""));
++        assert!(r.2.contains("codeGty.env"));
++        // Changes are quiet; a refusal exits 1 with the terminal's message.
++        assert_eq!(report_of(&["font", "X"], &[json!({"v":1,"id":"a","ok":true,"family":"X"})]), (0, "".into(), "".into()));
++        let refused = json!({"v":1,"id":"a","ok":false,"error":"notTrusted","message":"applied to this tab; not saved: saving is not implemented","reason":"saving is not implemented","applied":"tab"});
++        let r = report_of(&["font", "X", "--persist"], &[refused]);
++        assert_eq!(r.0, EXIT_FAILED);
++        assert_eq!(r.2, "gty: applied to this tab; not saved: saving is not implemented (notTrusted)\n");
++        let r = report_of(&["font", "--reset"], &[json!({"v":1,"id":"a","ok":true}), json!({"v":1,"id":"b","ok":false,"error":"denied","message":"off"})]);
++        assert_eq!(r.0, EXIT_FAILED);
++    }
++
++    /// The CLI on a real pseudo-terminal: the test is the terminal, on the
++    /// master side; the CLI opens the slave as if it were /dev/tty.
++    #[cfg(unix)]
++    mod pty {
++        use super::*;
++        use std::fs::File;
++        use std::io::Read;
++        use std::os::fd::{FromRawFd, OwnedFd};
++
++        fn openpty() -> (File, PathBuf, OwnedFd) {
++            let (mut master, mut slave) = (0, 0);
++            // SAFETY: openpty writes two fds; the name and modes are optional.
++            let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
++            assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
++            // SAFETY: both fds were just opened and are owned here.
++            let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
++            let path = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&slave)))
++                .or_else(|_| {
++                    // Not Linux: ttyname.
++                    // SAFETY: ttyname returns a static string or null.
++                    let p = unsafe { libc::ttyname(std::os::fd::AsRawFd::as_raw_fd(&slave)) };
++                    if p.is_null() {
++                        return Err(io::Error::last_os_error());
++                    }
++                    // SAFETY: a NUL-terminated string from ttyname.
++                    Ok(PathBuf::from(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()))
++                })
++                .unwrap();
++            (master, path, slave)
++        }
++
++        fn lflag(fd: &OwnedFd) -> libc::tcflag_t {
++            // SAFETY: plain data, filled by tcgetattr.
++            let mut t: libc::termios = unsafe { std::mem::zeroed() };
++            // SAFETY: an open terminal fd.
++            assert_eq!(unsafe { libc::tcgetattr(std::os::fd::AsRawFd::as_raw_fd(fd), &mut t) }, 0);
++            t.c_lflag
++        }
++
++        /// Runs `gty <args>` against a fake terminal on the master side, which
++        /// answers with `answer(request JSON)` per `Gty.Ctl=` request (if it
++        /// answers those at all) and always answers DA1.
++        fn run_against(a: &[&str], gty: Option<fn(&Value) -> Value>) -> (i32, String, String, Vec<Value>) {
++            let (mut master, path, slave) = openpty();
++            let before = lflag(&slave);
++            let argv = args(a);
++            let cli = std::thread::spawn(move || {
++                let (mut out, mut err) = (Vec::new(), Vec::new());
++                let mut open = || -> io::Result<Box<dyn Tty>> { Ok(Box::new(sys::open_raw(&path)?)) };
++                let code = run(&argv, &Env::default(), &mut open, &mut out, &mut err);
++                (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
++            });
++            // The terminal: read what the CLI writes, answer in order.
++            let mut seen = Vec::new();
++            let mut requests = Vec::new();
++            let mut buf = [0u8; 4096];
++            let deadline = Instant::now() + Duration::from_secs(10);
++            'outer: while Instant::now() < deadline {
++                let n = master.read(&mut buf).unwrap();
++                seen.extend_from_slice(&buf[..n]);
++                loop {
++                    let Some(esc) = seen.iter().position(|&b| b == 0x1b) else { seen.clear(); break };
++                    seen.drain(..esc);
++                    if seen.starts_with(DA1) {
++                        // gty's own answer.
++                        master.write_all(b"\x1b[?62;4;22;52c").unwrap();
++                        break 'outer;
++                    }
++                    let Some(end) = seen.windows(2).position(|w| w == b"\x1b\\") else { break };
++                    if end == 0 {
++                        seen.drain(..2);
++                        continue;
++                    }
++                    let seq: Vec<u8> = seen.drain(..end + 2).collect();
++                    if let Some(b64) = seq.strip_prefix(b"\x1b]1337;Gty.Ctl=") {
++                        let req: Value = serde_json::from_slice(&base64_decode(&String::from_utf8_lossy(&b64[..b64.len() - 2]))).unwrap();
++                        if let Some(answer) = gty {
++                            let mut r = answer(&req);
++                            r["v"] = json!(1);
++                            r["id"] = req["id"].clone();
++                            master.write_all(&reply(&r.to_string(), false)).unwrap();
++                        }
++                        requests.push(req);
++                    }
++                }
++            }
++            let (code, out, err) = cli.join().unwrap();
++            // Raw mode is undone.
++            assert_eq!(lflag(&slave), before);
++            (code, out, err, requests)
++        }
++
++        #[test]
++        fn answered_by_gty() {
++            let (code, out, err, reqs) = run_against(&["get", "size"], Some(|_| json!({"ok": true, "key": "codeGty.fontSize", "short": "size", "value": 15, "layer": "override"})));
++            assert_eq!((code, out.as_str(), err.as_str()), (0, "15\n", ""));
++            assert_eq!(reqs.len(), 1);
++            assert_eq!((&reqs[0]["v"], &reqs[0]["op"], &reqs[0]["key"]), (&json!(1), &json!("get"), &json!("size")));
++
++            let (code, out, _, reqs) = run_against(&["font", "Fira Code"], Some(|_| json!({"ok": true, "family": "'Fira Code', monospace", "size": 13})));
++            assert_eq!((code, out.as_str()), (0, ""));
++            assert_eq!(reqs[0]["family"], json!("'Fira Code', monospace"));
++
++            let (code, _, err, reqs) = run_against(&["font", "--reset"], Some(|r| if r["key"] == "size" { json!({"ok": false, "error": "denied", "message": "off"}) } else { json!({"ok": true}) }));
++            assert_eq!(code, EXIT_FAILED);
++            assert_eq!(reqs.len(), 2);
++            assert!(err.contains("gty: off (denied)"));
++
++            // --persist is sent as asked; the terminal's notTrusted is reported (exit 1).
++            let (code, _, err, reqs) = run_against(
++                &["set", "size", "14", "--persist"],
++                Some(|_| json!({"ok": false, "error": "notTrusted", "message": "applied to this tab; not saved: saving is not implemented", "applied": "tab"})),
++            );
++            assert_eq!(code, EXIT_FAILED);
++            assert_eq!(reqs[0]["persist"], json!(true));
++            assert!(err.contains("applied to this tab; not saved"));
++        }
++
++        #[test]
++        fn another_terminal_answers_only_da1() {
++            let (code, out, err, reqs) = run_against(&["get"], None);
++            assert_eq!((code, out.as_str()), (EXIT_NOT_GTY, ""));
++            assert!(err.contains("not a code-gty terminal"), "{err}");
++            assert_eq!(reqs.len(), 1);
++        }
++    }
++}
+diff --git a/app/test/cli.sh b/app/test/cli.sh
+new file mode 100755
+index 0000000..a911847
+--- /dev/null
++++ b/app/test/cli.sh
+@@ -0,0 +1,35 @@
++#!/bin/sh
++# The launcher's control words (gty font|set|get|unset|profile) on a system
++# without WebKitGTK: they run browser mode's program, with no library check
++# and no viewer choice, and fail as "not in a gty terminal" (exit 3) when
++# nothing answers.
++#   cli.sh <gty command> cache|memory
++#       cache: browser mode was unpacked into ~/.cache/gty/bin (no Python);
++#       memory: nothing was unpacked (run from memory)
++set -u
++cmd=$1 mode=$2
++fail() { echo "FAIL ($cmd cli, $mode): $*"; exit 1; }
++
++# No controlling terminal at all.
++out=$(setsid "$cmd" get size 2>&1 </dev/null); code=$?
++printf '%s\nexit %s\n' "$out" "$code"
++[ "$code" = 3 ] || fail "no terminal: exit $code, not 3"
++printf '%s\n' "$out" | grep -q 'no terminal to talk to' || fail "no terminal: not the message"
++printf '%s\n' "$out" | grep -q 'needs these libraries' && fail "the library check ran"
++
++# A terminal that never answers (script's pty): exit 3 after the wait.
++# A bad viewer setting does not matter to these words.
++out=$(GTY_VIEWER=nonsense script -q -e -c "$cmd font Mono" /dev/null 2>&1 </dev/null); code=$?
++printf '%s\nexit %s\n' "$out" "$code"
++[ "$code" = 3 ] || fail "silent terminal: exit $code, not 3"
++printf '%s\n' "$out" | grep -q 'no answer from the terminal' || fail "silent terminal: not the message"
++
++# Usage errors: exit 2.
++out=$("$cmd" font --size 2>&1 </dev/null); code=$?
++[ "$code" = 2 ] || fail "usage: exit $code, not 2 ($out)"
++
++case $mode in
++    cache) ls "$HOME"/.cache/gty/bin/gty-browser-* >/dev/null 2>&1 || fail "browser mode not unpacked into ~/.cache/gty/bin" ;;
++    memory) [ ! -e "$HOME/.cache/gty/bin" ] || fail "unpacked into ~/.cache/gty/bin instead of running from memory" ;;
++esac
++echo "ok ($cmd cli, $mode)"
+diff --git a/extension/test/unit/cliShim.test.ts b/extension/test/unit/cliShim.test.ts
+new file mode 100644
+index 0000000..7b0d563
+--- /dev/null
++++ b/extension/test/unit/cliShim.test.ts
+@@ -0,0 +1,106 @@
++// The `gty` command in VS Code's terminals (PLAN-osc1337-osc50-control §8.4):
++// the shims written next to the sidecar, and their directory appended to PATH.
++
++import assert from 'node:assert/strict';
++import { execFileSync } from 'node:child_process';
++import * as fs from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { appendPath, buildEnvironment, EnvMap } from '../../src/env';
++import { cliDirFor, cliShims, writeCliShims } from '../../src/sidecarBinary';
++
++test('cliShims: a sh script everywhere, and a .cmd on Windows, both running `<sidecar> ctl`', () => {
++  assert.deepEqual(cliShims('/opt/ext/bin/gty-sidecar', 'linux'), [
++    {
++      name: 'gty',
++      text: "#!/bin/sh\n# code-gty: the terminal control command (gty font, set, get, unset, profile).\nexec '/opt/ext/bin/gty-sidecar' ctl \"$@\"\n",
++      executable: true,
++    },
++  ]);
++  // A quote in the path stays one argument.
++  assert.match(cliShims("/home/o'neil/bin/gty-sidecar", 'darwin')[0].text, /exec '\/home\/o'\\''neil\/bin\/gty-sidecar' ctl "\$@"/);
++  const win = cliShims('C:\\Users\\a%b\\ext\\bin\\gty-sidecar.exe', 'win32');
++  assert.deepEqual(
++    win.map((s) => s.name),
++    ['gty', 'gty.cmd'],
++  );
++  assert.equal(win[1].text, '@"C:\\Users\\a%%b\\ext\\bin\\gty-sidecar.exe" ctl %*\r\n');
++  assert.equal(cliDirFor('/opt/ext/bin/gty-sidecar'), join('/opt/ext/bin', 'cli'));
++});
++
++test('writeCliShims writes the shims, executable, and rewrites only what changed', { skip: process.platform === 'win32' ? 'POSIX modes' : false }, () => {
++  const root = fs.mkdtempSync(join(tmpdir(), 'gty-cli-'));
++  try {
++    const dir = join(root, 'bin', 'cli');
++    assert.equal(writeCliShims(dir, '/x/gty-sidecar', 'linux'), dir);
++    const file = join(dir, 'gty');
++    assert.equal(fs.readFileSync(file, 'utf8'), cliShims('/x/gty-sidecar', 'linux')[0].text);
++    assert.equal(fs.statSync(file).mode & 0o777, 0o755);
++    assert.deepEqual(fs.readdirSync(dir), ['gty']);
++    // Unchanged: the same file is kept.
++    const ino = fs.statSync(file).ino;
++    writeCliShims(dir, '/x/gty-sidecar', 'linux');
++    assert.equal(fs.statSync(file).ino, ino);
++    // Another sidecar: rewritten.
++    writeCliShims(dir, '/y/gty-sidecar', 'linux');
++    assert.match(fs.readFileSync(file, 'utf8'), /exec '\/y\/gty-sidecar' ctl/);
++    assert.deepEqual(fs.readdirSync(dir), ['gty']);
++    // A directory that cannot be written: an error for the caller.
++    fs.writeFileSync(join(root, 'file'), '');
++    assert.throws(() => writeCliShims(join(root, 'file', 'cli'), '/x/gty-sidecar', 'linux'));
++  } finally {
++    fs.rmSync(root, { recursive: true, force: true });
++  }
++});
++
++test('the shim runs the sidecar with ctl and every argument', { skip: process.platform === 'win32' ? 'POSIX sh' : false }, () => {
++  const root = fs.mkdtempSync(join(tmpdir(), 'gty-cli-'));
++  try {
++    // A stand-in sidecar that prints its arguments, one per line.
++    const fake = join(root, "side car's");
++    fs.writeFileSync(fake, '#!/bin/sh\nfor a in "$@"; do printf "[%s]\\n" "$a"; done\n', { mode: 0o755 });
++    const dir = writeCliShims(join(root, 'cli'), fake, 'linux');
++    const out = execFileSync(join(dir, 'gty'), ['font', 'JetBrains Mono', '--size', '14'], { encoding: 'utf8' });
++    assert.equal(out, '[ctl]\n[font]\n[JetBrains Mono]\n[--size]\n[14]\n');
++  } finally {
++    fs.rmSync(root, { recursive: true, force: true });
++  }
++});
++
++test('appendPath adds the directory at the end, once', () => {
++  const env: EnvMap = { PATH: '/usr/bin:/bin' };
++  appendPath(env, '/ext/cli', false);
++  assert.equal(env.PATH, '/usr/bin:/bin:/ext/cli');
++  appendPath(env, '/ext/cli', false);
++  assert.equal(env.PATH, '/usr/bin:/bin:/ext/cli');
++  const trailing: EnvMap = { PATH: '/bin:' };
++  appendPath(trailing, '/ext/cli', false);
++  assert.equal(trailing.PATH, '/bin:/ext/cli');
++  const none: EnvMap = {};
++  appendPath(none, '/ext/cli', false);
++  assert.equal(none.PATH, '/ext/cli');
++  // Windows: `Path` keeps its spelling, `;` separates, and case does not matter.
++  const win: EnvMap = { Path: 'C:\\Windows;C:\\EXT\\CLI' };
++  appendPath(win, 'c:\\ext\\cli', true);
++  assert.deepEqual(win, { Path: 'C:\\Windows;C:\\EXT\\CLI' });
++  appendPath(win, 'D:\\gty', true);
++  assert.deepEqual(win, { Path: 'C:\\Windows;C:\\EXT\\CLI;D:\\gty' });
++});
++
++test('buildEnvironment appends the gty directory after the patches, so an installed gty wins', () => {
++  const base = {
++    hostEnv: { PATH: '/bin', HOME: '/h' },
++    platform: 'linux',
++    inheritEnv: true,
++    term: 'xterm-256color',
++    vscodeVersion: '1.99.0',
++    detectLocale: 'off',
++    uiLanguage: 'en',
++    patches: [{ PATH: '${env:PATH}:/opt/gty/bin' }],
++    vars: { userHome: '/h', pathSeparator: '/' },
++  };
++  assert.equal(buildEnvironment({ ...base, cliDir: '/ext/bin/cli' }).PATH, '/bin:/opt/gty/bin:/ext/bin/cli');
++  // Off (codeGty.cli false, or no shim): PATH as before.
++  assert.equal(buildEnvironment(base).PATH, '/bin:/opt/gty/bin');
++});
+diff --git a/extension/test/conformance/cli.test.ts b/extension/test/conformance/cli.test.ts
+new file mode 100644
+index 0000000..87fff7a
+--- /dev/null
++++ b/extension/test/conformance/cli.test.ts
+@@ -0,0 +1,135 @@
++// The `gty` command against a real tab (PLAN-osc1337-osc50-control §8, §14.4
++// G-cli): a shell in a real sidecar session runs the sidecar's own `ctl`
++// (`gty-sidecar ctl get`, `gty-sidecar ctl font X`, ...), and through the
++// VS Code shim on PATH. The session's host engine answers on the PTY, as in a
++// tab. Checked: each exit code, what the command prints, and the tab's
++// settings afterwards.
++
++import assert from 'node:assert/strict';
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { writeCliShims } from '../../src/sidecarBinary';
++import { BIN, ENV, startRealSession, until } from './realSession';
++
++const dir = mkdtempSync(join(tmpdir(), 'gty-cliconf-'));
++process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
++
++const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
++
++/**
++ * Runs each command in the session's shell, its output in `<n>.out` and its
++ * exit code in `<n>.rc`, then prints `done`. Returns the session.
++ */
++async function runCommands(commands: string[], settings: Record<string, unknown>, env: Record<string, string> = ENV) {
++  const lines = commands.map((c, i) => `${c} >${sq(join(dir, `${i}.out`))} 2>&1; echo $? >${sq(join(dir, `${i}.rc`))}`);
++  const script = `${lines.join('\n')}\nprintf 'done\\n'; sleep 20`;
++  const s = await startRealSession({
++    command: '/bin/sh',
++    args: ['-c', script],
++    cwd: dir,
++    env,
++    create: { name: 'cli' },
++    settings,
++    cols: 100,
++    rows: 30,
++    metrics: { cellWidth: 18, cellHeight: 36, dpr: 2 },
++  });
++  await until(() => /done/.test(s.session.screenText()), 60000, 'the commands to finish');
++  const result = commands.map((_, i) => ({ rc: Number(readFileSync(join(dir, `${i}.rc`), 'utf8').trim()), out: readFileSync(join(dir, `${i}.out`), 'utf8') }));
++  return { s, result };
++}
++
++const SETTINGS = {
++  'codeGty.fontSize': 13,
++  'codeGty.settingsProfiles': { Presenter: { 'codeGty.fontSize': 22 } },
++};
++
++test('gty-sidecar ctl in a real tab: get, font, set, profile, refusals and usage errors', { skip: !BIN ? 'needs the sidecar' : false, timeout: 90000 }, async () => {
++  const g = sq(BIN!);
++  writeFileSync(join(dir, 'team.jsonc'), '// team profiles\n{ "talk": { "terminal.integrated.lineHeight": 1.4, }, }');
++  const { s, result } = await runCommands(
++    [
++      `${g} ctl get size`,
++      `${g} ctl font 'Fira Code'`,
++      `${g} ctl font`,
++      `${g} ctl font --bigger 2`,
++      `${g} ctl get size --json`,
++      `${g} ctl set size 1000`,
++      `${g} ctl set codeGty.env '{}'`,
++      `${g} ctl profile Presenter`,
++      `${g} ctl profile`,
++      `${g} ctl profile ./team.jsonc#/talk`,
++      `${g} ctl set cursorStyle underline --persist`,
++      `${g} ctl font --size`,
++      `${g} ctl get`,
++      `${g} ctl --attach`,
++    ],
++    SETTINGS,
++  );
++  try {
++    const [get, font, show, bigger, json, bad, notAllowed, profile, profileShow, file, persist, usage, all, other] = result;
++    assert.deepEqual(get, { rc: 0, out: '13\n' });
++    assert.deepEqual(font, { rc: 0, out: '' });
++    assert.deepEqual(show, { rc: 0, out: "font  'Fira Code', monospace  (override)\nsize  13  (settings)\n" });
++    assert.deepEqual(bigger, { rc: 0, out: '' });
++    assert.equal(json.rc, 0);
++    assert.deepEqual(JSON.parse(json.out), { ok: true, key: 'codeGty.fontSize', short: 'size', value: 15, layer: 'override' });
++    assert.deepEqual(bad, { rc: 1, out: 'gty: size must be a number from 6 to 72 (badValue)\n' });
++    assert.deepEqual(notAllowed, { rc: 1, out: 'gty: codeGty.env cannot be changed from the terminal (notAllowed)\n' });
++    assert.deepEqual(profile, { rc: 0, out: '' });
++    assert.deepEqual(profileShow, { rc: 0, out: 'active: Presenter\ndefined: Presenter\n' });
++    // A file is read where the shell runs and sent inline (D8).
++    assert.deepEqual(file, { rc: 0, out: '' });
++    // A save is sent as asked: the tab changes, and the terminal's refusal is reported (step 7 signs it).
++    assert.deepEqual(persist, { rc: 1, out: 'gty: applied to this tab; not saved: saving is not implemented (notTrusted)\n' });
++    assert.equal(usage.rc, 2);
++    assert.match(usage.out, /--size needs a size/);
++    assert.equal(all.rc, 0);
++    assert.match(all.out, /^font {2,}'Fira Code', monospace {2}\(override\)$/m);
++    assert.match(all.out, /^lineHeight {2,}1\.4 {2}\(profile\)$/m);
++    assert.match(all.out, /^cursorStyle {2,}underline {2}\(override\)$/m);
++    assert.equal(other.rc, 2);
++    assert.match(other.out, /the gty app is not installed/);
++
++    // The tab: the font override, the profile from the file, and the unsaved cursor style.
++    const cfg = s.session.config();
++    assert.equal(cfg.fontFamily, "'Fira Code', monospace");
++    assert.equal(cfg.lineHeight, 1.4);
++    assert.equal(cfg.cursorStyle, 'underline');
++    assert.match(s.session.settingsProfile ?? '', /^SETTINGS_INLINE:/);
++    // The profile switch took the size from Presenter, then the file's profile sets no size: the override from --bigger was removed by Presenter.
++    assert.equal(cfg.fontSize, 13);
++    // Nothing the requests and replies carried is left on the screen.
++    assert.equal(s.session.screenText().trim(), 'done');
++    assert.deepEqual(s.errors, []);
++  } finally {
++    s.dispose();
++  }
++});
++
++test('the VS Code shim on PATH runs the sidecar: gty font X, gty get', { skip: !BIN || process.platform === 'win32' ? 'needs the sidecar and sh' : false, timeout: 90000 }, async () => {
++  const cli = writeCliShims(join(dir, 'shim'), BIN!);
++  const { s, result } = await runCommands(['gty font Iosevka --size 16', 'gty get font', 'gty unset --all', 'gty get size', 'gty --version'], SETTINGS, {
++    ...ENV,
++    PATH: `${ENV.PATH}:${cli}`,
++  });
++  try {
++    assert.deepEqual(
++      result.slice(0, 4),
++      [
++        { rc: 0, out: '' },
++        { rc: 0, out: "'Iosevka', monospace\n" },
++        { rc: 0, out: '' },
++        { rc: 0, out: '13\n' },
++      ],
++    );
++    // Not a control word: the shim says what it is.
++    assert.equal(result[4].rc, 2);
++    assert.match(result[4].out, /the gty app is not installed here; this gty is the terminal control command/);
++    assert.deepEqual(s.session.settingsOverrides, {});
++  } finally {
++    s.dispose();
++  }
++});
+diff --git a/sidecar/src/lib.rs b/sidecar/src/lib.rs
+index 3c59a00..65389cd 100644
+--- a/sidecar/src/lib.rs
++++ b/sidecar/src/lib.rs
+@@ -14,7 +14,8 @@
+ //! VS Code.
+ 
+ mod decode;
+-#[cfg(feature = "native")]
++/// The native app's side (the `native` feature), and the `gty` control
++/// command (`native::ctl`), which every build has.
+ pub mod native;
+ mod procinfo;
+ mod protocol;
+@@ -65,6 +66,8 @@ pub fn run_cli(args: &[String]) -> i32 {
+             return 0;
+         }
+         Some("--selftest") => return selftest(),
++        // `gty font|set|get|unset|profile` (PLAN-osc1337-osc50-control §8.4): VS Code's `gty` shim runs this.
++        Some("ctl") => return native::ctl::main(&args[1..]),
+         Some("--server") => {
+             let args: Vec<String> = args[1..].to_vec();
+             let Some(dir) = args.first() else {
+@@ -75,7 +78,7 @@ pub fn run_cli(args: &[String]) -> i32 {
+             return server::run(dir.into(), vt);
+         }
+         Some(other) => {
+-            eprintln!("usage: gty-sidecar [--version | --server <dir> [--vt <wasm>]]  (unknown argument {other:?})");
++            eprintln!("usage: gty-sidecar [--version | --server <dir> [--vt <wasm>] | ctl <gty command>]  (unknown argument {other:?})");
+             return 2;
+         }
+         None => {}
+diff --git a/sidecar/src/native/mod.rs b/sidecar/src/native/mod.rs
+index fa233b6..2d9ba02 100644
+--- a/sidecar/src/native/mod.rs
++++ b/sidecar/src/native/mod.rs
+@@ -1,7 +1,10 @@
+ //! The native app's side of the sidecar crate (the `native` feature): what
+ //! the desktop app (app/) and its browser mode (app/browser/, and the app
+-//! itself on Windows and macOS) share. Not built into the VSIX sidecar.
++//! itself on Windows and macOS) share. Not built into the VSIX sidecar,
++//! except `ctl`, the `gty` control command, which every build has (VS Code's
++//! terminals run it as `gty-sidecar ctl`).
+ //!
++//! - ctl: `gty font|set|get|unset|profile` (every build)
+ //! - client: finding, starting and connecting to the session daemon
+ //! - bridge: the page's WebSocket to the daemon
+ //! - boot: unpacking, the page's start-up data, settings, the viewer choice,
+@@ -10,13 +13,23 @@
+ //! - page: the page's files as the Linux launcher carries them (app/pack.sh)
+ //! - sessions: `gty --list` and `gty --attach`
+ 
++#[cfg(feature = "native")]
+ pub mod boot;
++#[cfg(feature = "native")]
+ pub mod bridge;
++#[cfg(feature = "native")]
+ pub mod browser;
++#[cfg(feature = "native")]
+ pub mod client;
++pub mod ctl;
++#[cfg(feature = "native")]
+ mod http;
++#[cfg(feature = "native")]
+ pub mod launch;
++#[cfg(feature = "native")]
+ pub mod page;
++#[cfg(feature = "native")]
+ pub mod sessions;
+ 
++#[cfg(feature = "native")]
+ pub use boot::{Asset, Assets, Viewer};
+diff --git a/app/src/main.rs b/app/src/main.rs
+index 7f4723e..f410f90 100644
+--- a/app/src/main.rs
++++ b/app/src/main.rs
+@@ -20,13 +20,13 @@ mod clipboard;
+ #[cfg(all(windows, target_env = "gnu"))]
+ mod webview2_loader;
+ 
+-use gty_sidecar::native::{boot, bridge, browser, sessions, Viewer};
++use gty_sidecar::native::{boot, bridge, browser, ctl, sessions, Viewer};
+ use serde::Deserialize;
+ use std::borrow::Cow;
+ use std::time::{Duration, Instant};
+ use tao::event::{Event, WindowEvent};
+ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+-use tao::window::WindowBuilder;
++use tao::window::{UserAttentionType, WindowBuilder};
+ use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
+ use wry::WebViewBuilder;
+ 
+@@ -40,7 +40,11 @@ enum FromPage {
+     Open { url: String },
+     ClipboardWrite { text: String },
+     ClipboardRead { id: u64 },
++    /// A settings profile file (PLAN-osc1337-osc50-control §6.2).
++    ReadText { id: u64, path: String },
+     Notify { title: String, body: String },
++    /// The window asks for attention: `critical`, `informational`, or `none` to stop.
++    Attention { kind: String },
+     Log { level: String, message: String },
+     Quit,
+     /// Browser mode only (sessions to end when the page is gone).
+@@ -51,6 +55,8 @@ enum UserEvent {
+     Page(FromPage),
+     /// The clipboard's text, for the page's ClipboardRead `id`.
+     ClipboardText { id: u64, text: String },
++    /// The reply to a page's ReadText `id`: `{ text }` or `{ error }`.
++    Reply { id: u64, value: serde_json::Value },
+ }
+ 
+ fn main() {
+@@ -75,6 +81,12 @@ fn main() {
+             parent_console();
+             std::process::exit(sessions::list_command())
+         }
++        // `gty font|set|get|unset|profile`: changes the terminal this runs in
++        // (PLAN-osc1337-osc50-control §8), through the console it was started from.
++        Some(word) if ctl::is_word(word) => {
++            parent_console();
++            std::process::exit(ctl::main(&args))
++        }
+         _ => {}
+     }
+     let attach = match sessions::attach_arg(&mut args) {
+@@ -98,7 +110,7 @@ fn main() {
+         }
+     };
+     if let Some(other) = args.first() {
+-        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH] | --webview] | gty --list | gty --version  (unknown argument {other:?})");
++        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH] | --webview] | gty --list | gty --version | gty font|set|get|unset|profile ...  (unknown argument {other:?})");
+         std::process::exit(2);
+     }
+     let in_browser = match viewer {
+@@ -116,7 +128,8 @@ fn main() {
+ }
+ 
+ /// Windows: a GUI program has no console of its own, so the commands that
+-/// only print write to the console gty was started from, if any.
++/// only print (and `gty font` and the other control words, which talk to the
++/// console) use the console gty was started from, if any.
+ fn parent_console() {
+     #[cfg(windows)]
+     {
+@@ -239,7 +252,20 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+                         let _ = proxy.send_event(UserEvent::ClipboardText { id, text });
+                     });
+                 }
++                FromPage::ReadText { id, path } => {
++                    // Off the event loop: the file may be on a slow mount.
++                    let proxy = clipboard_proxy.clone();
++                    std::thread::spawn(move || {
++                        let _ = proxy.send_event(UserEvent::Reply { id, value: boot::read_text_reply(&path) });
++                    });
++                }
+                 FromPage::Notify { title, body } => boot::notify(&title, &body),
++                FromPage::Attention { kind } => match kind.as_str() {
++                    "critical" => window.request_user_attention(Some(UserAttentionType::Critical)),
++                    "informational" => window.request_user_attention(Some(UserAttentionType::Informational)),
++                    "none" => window.request_user_attention(None),
++                    _ => {}
++                },
+                 FromPage::Log { level, message } => eprintln!("[gty {level}] {message}"),
+                 FromPage::Quit => *control_flow = ControlFlow::Exit,
+                 FromPage::Session {} => {}
+@@ -247,6 +273,9 @@ fn run(attach: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+             Event::UserEvent(UserEvent::ClipboardText { id, text }) => {
+                 send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": text }));
+             }
++            Event::UserEvent(UserEvent::Reply { id, value }) => {
++                send(&webview, serde_json::json!({ "type": "reply", "id": id, "value": value }));
++            }
+             _ => {}
+         }
+     });
+diff --git a/app/browser/src/main.rs b/app/browser/src/main.rs
+index 7e03043..5cdc7cc 100644
+--- a/app/browser/src/main.rs
++++ b/app/browser/src/main.rs
+@@ -7,12 +7,17 @@
+ //!
+ //!   gty-browser [--attach [SESSION]] [--browser[=PATH]]   the terminal in a web browser
+ //!   gty-browser --list | ls          the daemon's sessions
++//!   gty-browser font|set|get|unset|profile ...   change the terminal this runs in
+ //!   gty-browser --server ... | --selftest | --version
++//!
++//! The launcher runs this program (not the app) for the control words, so
++//! they work where WebKitGTK is missing; they are handled before the page is
++//! loaded, so GTY_PAGE is not needed.
+ 
+ #[path = "../../src/assets.rs"]
+ mod assets;
+ 
+-use gty_sidecar::native::{boot, browser, sessions};
++use gty_sidecar::native::{boot, browser, ctl, sessions};
+ 
+ const VERSION: &str = env!("CARGO_PKG_VERSION");
+ 
+@@ -31,6 +36,8 @@ fn main() {
+             return;
+         }
+         Some("--list") | Some("ls") if args.len() == 1 => std::process::exit(sessions::list_command()),
++        // `gty font|set|get|unset|profile` (PLAN-osc1337-osc50-control §8.3).
++        Some(word) if ctl::is_word(word) => std::process::exit(ctl::main(&args)),
+         _ => {}
+     }
+     let attach = match sessions::attach_arg(&mut args) {
+@@ -54,7 +61,7 @@ fn main() {
+         }
+     };
+     if let Some(other) = args.first() {
+-        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH]] | gty --list | gty --version  (unknown argument {other:?})");
++        eprintln!("usage: gty [--attach [SESSION]] [--browser[=PATH]] | gty --list | gty --version | gty font|set|get|unset|profile ...  (unknown argument {other:?})");
+         std::process::exit(2);
+     }
+     std::process::exit(browser::run(VERSION, &assets::ASSETS, browser_path, attach));
+diff --git a/app/gty.sh b/app/gty.sh
+index ae0f7c9..8ab63fd 100755
+--- a/app/gty.sh
++++ b/app/gty.sh
+@@ -25,6 +25,10 @@
+ #   browser         browser mode
+ #
+ #   gty [args...]        the app (or gty --version, gty --server ...)
++#   gty font|set|get|unset|profile ...
++#                        change the terminal this runs in: always browser
++#                        mode's program (static, so it runs where WebKitGTK is
++#                        missing), with no viewer choice or library check
+ #   GTY_SKIP_CHECK=1     skip the library check
+ #   GTY_NO_MEMFD=1       always run from ~/.cache/gty/bin
+ 
+@@ -162,25 +166,34 @@ settings_file() {
+     echo "${XDG_CONFIG_HOME:-${HOME:-}/.config}/code-gty/settings.json"
+ }
+ 
++# The terminal control words (PLAN-osc1337-osc50-control §8.3): they need no
++# window, so the viewer and the libraries do not matter.
++cli=
++case ${1:-} in
++    font | set | get | unset | profile) cli=yes ;;
++esac
++
+ # The viewer: the command line, then GTY_VIEWER, then the settings (the
+ # "gty.viewer" key; the programs read the rest of the file themselves).
+ viewer=
+-for a in "$@"; do
+-    case $a in
+-        --browser | --browser=*) viewer=browser ;;
+-        --webview) viewer=webview ;;
++if [ -z "$cli" ]; then
++    for a in "$@"; do
++        case $a in
++            --browser | --browser=*) viewer=browser ;;
++            --webview) viewer=webview ;;
++        esac
++    done
++    if [ -z "$viewer" ]; then
++        viewer=${GTY_VIEWER:-}
++    fi
++    if [ -z "$viewer" ] && [ -r "$(settings_file)" ]; then
++        viewer=$(sed -n 's/.*"gty\.viewer"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$(settings_file)" | head -n 1)
++    fi
++    case ${viewer:-auto} in
++        auto | webview | browser) viewer=${viewer:-auto} ;;
++        *) die "unknown viewer \"$viewer\" (auto, webview or browser)" ;;
+     esac
+-done
+-if [ -z "$viewer" ]; then
+-    viewer=${GTY_VIEWER:-}
+-fi
+-if [ -z "$viewer" ] && [ -r "$(settings_file)" ]; then
+-    viewer=$(sed -n 's/.*"gty\.viewer"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$(settings_file)" | head -n 1)
+ fi
+-case ${viewer:-auto} in
+-    auto | webview | browser) viewer=${viewer:-auto} ;;
+-    *) die "unknown viewer \"$viewer\" (auto, webview or browser)" ;;
+-esac
+ 
+ 
+ # Runs the app ($1 = app) or browser mode ($1 = browser) with the rest of
+@@ -253,7 +266,9 @@ case " $GTY_ARCHES " in
+     *" $machine "*) ;;
+     *) die "this is gty-$GTY_PLATFORM, for $GTY_ARCHES machines, and this one is $machine" ;;
+ esac
+-# Browser mode is static: no loader or libraries to check.
++# Browser mode is static: no loader or libraries to check. It also runs
++# the control words, before it reads the page.
++[ -n "$cli" ] && run browser "$@"
+ [ "$viewer" = browser ] && run browser "$@"
+ # The app's dynamic loader (its ELF interpreter): missing when this is the
+ # wrong C library, or 32-bit ARM on a 64-bit system without armhf libraries.
+diff --git a/Dockerfile b/Dockerfile
+index f4bc2a9..98c2a1b 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -322,18 +322,21 @@ COPY --from=webview /src/app/assets /app/assets
+ 
+ # The launcher where WebKitGTK is missing: it names the packages and exits
+ # 127, both from the cache (no Python) and from memory; and it says which
+-# build to use on the wrong C library or machine.
++# build to use on the wrong C library or machine. The control words
++# (gty font ...) run browser mode's program there, with no library check.
+ FROM ${DEBIAN_IMAGE} AS test-app-deps
+ COPY --from=app-build /out/gty-linux-x64 /usr/local/bin/gty
+ COPY --from=app-alpine-x64 /out/gty-alpine-x64 /usr/local/bin/
+ COPY --from=app-linux-arm64 /out/gty-linux-arm64 /usr/local/bin/
+-COPY app/test/deps.sh app/test/viewer.sh app/test/fake-browser /test/
++COPY app/test/deps.sh app/test/viewer.sh app/test/cli.sh app/test/fake-browser /test/
+ RUN set -e; debian='libwebkit2gtk-4.1.so.0'; \
+     /test/deps.sh gty cache "$debian" 'sudo apt install.* libwebkit2gtk-4.1-0' 'sudo dnf install.* webkit2gtk4.1' \
+       'sudo pacman -S --needed.* webkit2gtk-4.1' 'sudo zypper install.* libwebkit2gtk-4_1-0'; \
++    /test/cli.sh gty cache; \
+     apt-get update && apt-get install -y --no-install-recommends python3-minimal && rm -rf /var/lib/apt/lists/*; \
+     rm -rf "$HOME/.cache/gty"; \
+     /test/deps.sh gty memory "$debian" 'sudo apt install.* libwebkit2gtk-4.1-0'; \
++    /test/cli.sh gty memory; \
+     /test/deps.sh gty-alpine-x64 wrong 'for Alpine and other musl systems.*needs gty-linux-x64'; \
+     /test/deps.sh gty-linux-arm64 wrong 'for aarch64 machines, and this one is x86_64'; \
+     /test/viewer.sh missing; \
+diff --git a/extension/package.json b/extension/package.json
+index b554ef9..4fbb87d 100644
+--- a/extension/package.json
++++ b/extension/package.json
+@@ -54,7 +54,9 @@
+       { "command": "codeGty.showRecentOutput", "title": "Show Recent Output (Accessible)", "category": "Ghostty" },
+       { "command": "codeGty.rename", "title": "Rename Terminal", "category": "Ghostty" },
+       { "command": "codeGty.restartSidecar", "title": "Restart PTY Sidecar", "category": "Ghostty" },
+-      { "command": "codeGty.manageSessions", "title": "Manage Sessions…", "category": "Ghostty" }
++      { "command": "codeGty.manageSessions", "title": "Manage Sessions…", "category": "Ghostty" },
++      { "command": "codeGty.switchSettingsProfile", "title": "Switch Settings Profile…", "category": "Ghostty" },
++      { "command": "codeGty.resetTerminalSettings", "title": "Reset Terminal Settings", "category": "Ghostty" }
+     ],
+     "menus": {
+       "webview/context": [
+@@ -144,6 +146,38 @@
+           "default": true,
+           "markdownDescription": "Keep terminal sessions running when the window reloads or closes, and reattach them when the workspace opens again (like tmux). Sessions live in a per-user sidecar daemon; **Ghostty: Manage Sessions…** lists them, opens one in this window (taking it from another) or kills it. When not set, follows `#terminal.integrated.enablePersistentSessions#`. Takes effect after a reload."
+         },
++        "codeGty.settingsProfiles": {
++          "type": "object",
++          "default": {},
++          "additionalProperties": { "type": "object" },
++          "markdownDescription": "Named settings profiles. Each is an object of settings, as in `settings.json`; only the appearance keys apply (`codeGty.fontFamily`, `codeGty.fontSize`, `codeGty.colors`, `codeGty.highlightCursorLine`, and the `terminal.integrated` font, cursor, scrollback, contrast and bell settings). A terminal takes one with **Ghostty: Switch Settings Profile…**, or a program can with `OSC 1337 ; SetProfile=<name>`. Example: `\"Presenter\": { \"codeGty.fontSize\": 22 }`."
++        },
++        "codeGty.settingsProfile": {
++          "type": "string",
++          "default": "",
++          "markdownDescription": "The settings profile new terminals start with, and terminals that have not switched follow: empty for none, a name from `#codeGty.settingsProfiles#`, `NAME:<name>`, `SETTINGS_PATH:<absolute path to a JSON file>`, `SETTINGS_PTR:<absolute path>:<JSON Pointer>` (an object inside the file), or `SETTINGS_INLINE:<base64 JSON>`. Files may have comments."
++        },
++        "codeGty.programSettings": {
++          "type": "string",
++          "enum": ["save", "tab", "off"],
++          "enumDescriptions": [
++            "Programs may change how a terminal looks (for that terminal only), and save changes when the request is signed (`gty ... --persist`).",
++            "Programs may change how a terminal looks, for that terminal only. Nothing a program sends is saved.",
++            "Programs may not change a terminal's settings at all: sequences such as `SetColors`, `CursorShape`, `SetProfile`, OSC 50 sets, and the `gty` commands that change settings are refused. Queries still answer."
++          ],
++          "default": "save",
++          "markdownDescription": "What programs in the terminal may do to its settings, with iTerm2 sequences (`SetColors`, `CursorShape`, `HighlightCursorLine`, `ClearScrollback`, `SetProfile`), OSC 50 (the font and the cursor) and the `Gty.Ctl` control channel. Queries (`OSC 50 ; ?`, `ReportVariable`, `gty get`) are always answered."
++        },
++        "codeGty.cli": {
++          "type": "boolean",
++          "default": true,
++          "markdownDescription": "Put a `gty` command on `PATH` in new terminals (appended, so an installed gty app still wins): `gty font`, `gty set`, `gty get`, `gty unset` and `gty profile` change the terminal they run in. It runs this extension's sidecar (`gty-sidecar ctl`). The command names are provisional."
++        },
++        "codeGty.highlightCursorLine": {
++          "type": "boolean",
++          "default": false,
++          "markdownDescription": "Draw a band behind the row the cursor is on. A program can also turn it on for one terminal with the iTerm2 sequence `OSC 1337 ; HighlightCursorLine=yes`."
++        },
+         "codeGty.images": {
+           "type": "boolean",
+           "default": true,
+diff --git a/extension/src/sidecarBinary.ts b/extension/src/sidecarBinary.ts
+index 0c04d57..41be5dd 100644
+--- a/extension/src/sidecarBinary.ts
++++ b/extension/src/sidecarBinary.ts
+@@ -54,3 +54,63 @@ export function verifyChecksum(file: string, sumFile: string): void {
+     throw new Error(`Sidecar checksum mismatch (expected ${expected}, got ${actual}); refusing to run it.`);
+   }
+ }
++
++// ---- the `gty` command in VS Code's terminals (PLAN-osc1337-osc50-control §8.4) ----
++
++/** A file the shim directory holds. */
++export interface Shim {
++  name: string;
++  text: string;
++  executable: boolean;
++}
++
++/** The shell's single quotes: `'…'`, with `'` written `'\''`. */
++function shQuote(s: string): string {
++  return `'${s.replace(/'/g, `'\\''`)}'`;
++}
++
++/**
++ * The `gty` shims for a sidecar: `gty` (POSIX sh), and `gty.cmd` on Windows.
++ * Both run `<sidecar> ctl <words…>`; the sidecar answers only the control
++ * words and says what it is for anything else.
++ */
++export function cliShims(sidecar: string, platform: string = process.platform): Shim[] {
++  const shims: Shim[] = [
++    { name: 'gty', text: `#!/bin/sh\n# code-gty: the terminal control command (gty font, set, get, unset, profile).\nexec ${shQuote(sidecar)} ctl "$@"\n`, executable: true },
++  ];
++  if (platform === 'win32') {
++    // cmd.exe: `%` doubled so a path keeps it; the exit code is the sidecar's.
++    shims.push({ name: 'gty.cmd', text: `@"${sidecar.replace(/%/g, '%%')}" ctl %*\r\n`, executable: false });
++  }
++  return shims;
++}
++
++/**
++ * Writes the shims into `dir` (created if needed), rewriting only what
++ * changed. Returns `dir`; throws if it cannot be written.
++ */
++export function writeCliShims(dir: string, sidecar: string, platform: string = process.platform): string {
++  fs.mkdirSync(dir, { recursive: true });
++  for (const shim of cliShims(sidecar, platform)) {
++    const file = path.join(dir, shim.name);
++    let current: string | undefined;
++    try {
++      current = fs.readFileSync(file, 'utf8');
++    } catch {
++      current = undefined;
++    }
++    if (current !== shim.text) {
++      // A new file renamed over the old one: a shell running the old one is not disturbed.
++      const tmp = `${file}.${process.pid}.tmp`;
++      fs.writeFileSync(tmp, shim.text, { mode: shim.executable ? 0o755 : 0o644 });
++      fs.renameSync(tmp, file);
++    }
++    if (shim.executable && platform !== 'win32') ensureExecutable(file);
++  }
++  return dir;
++}
++
++/** Where the shims go: `cli/` next to the sidecar binary. */
++export function cliDirFor(sidecar: string): string {
++  return path.join(path.dirname(sidecar), 'cli');
++}
+diff --git a/extension/src/env.ts b/extension/src/env.ts
+index 8ab6914..11e912b 100644
+--- a/extension/src/env.ts
++++ b/extension/src/env.ts
+@@ -84,8 +84,12 @@ export interface EnvInput {
+   detectLocale: string;
+   /** vscode.env.language, e.g. "en" or "de". */
+   uiLanguage: string;
++  /** iTerm2's feature string (engine/iterm.ts `featureString`), set as TERM_FEATURES. */
++  termFeatures?: string;
+   /** Applied in order: terminal.integrated.env.<os>, codeGty.env, profile env. */
+   patches: EnvPatch[];
++  /** The directory of the `gty` shim, appended to PATH after the patches (`codeGty.cli`). */
++  cliDir?: string;
+   vars: Omit<VariableContext, 'env'>;
+ }
+ 
+@@ -108,15 +112,35 @@ export function buildEnvironment(input: EnvInput): EnvMap {
+   set(env, 'TERM_PROGRAM', 'vscode', win);
+   set(env, 'TERM_PROGRAM_VERSION', input.vscodeVersion, win);
+   set(env, 'CODE_GTY', '1', win);
++  // What programs would otherwise ask with OSC 1337 Capabilities (iTerm2's feature reporting).
++  if (input.termFeatures) set(env, 'TERM_FEATURES', input.termFeatures, win);
+ 
+   if (!win && shouldSetLocale(env, input.detectLocale)) {
+     set(env, 'LANG', localeFor(input.uiLanguage), win);
+   }
+ 
+   for (const patch of input.patches) applyPatch(env, patch, input.vars, win);
++  if (input.cliDir) appendPath(env, input.cliDir, win);
+   return env;
+ }
+ 
++/**
++ * Adds a directory at the end of PATH (unless it is there already), so a
++ * program of the same name earlier on PATH still wins: an installed gty app
++ * over the `gty` shim (PLAN-osc1337-osc50-control §8.4).
++ */
++export function appendPath(env: EnvMap, dir: string, win: boolean): void {
++  const sep = win ? ';' : ':';
++  const current = lookup(env, 'PATH', win);
++  if (!current) {
++    set(env, 'PATH', dir, win);
++    return;
++  }
++  const same = (a: string) => (win ? a.toLowerCase() === dir.toLowerCase() : a === dir);
++  if (current.split(sep).some(same)) return;
++  set(env, 'PATH', `${current}${current.endsWith(sep) ? '' : sep}${dir}`, win);
++}
++
+ function shouldSetLocale(env: EnvMap, mode: string): boolean {
+   if (mode === 'off') return false;
+   if (mode === 'on') return true;
+diff --git a/extension/src/terminalConfig.ts b/extension/src/terminalConfig.ts
+index 49aae9c..f538d6b 100644
+--- a/extension/src/terminalConfig.ts
++++ b/extension/src/terminalConfig.ts
+@@ -6,9 +6,11 @@ import * as os from 'node:os';
+ import * as path from 'node:path';
+ import * as vscode from 'vscode';
+ import { buildEnvironment, EnvMap, EnvPatch } from './env';
++import { featureFlags, featureString } from './engine/iterm';
+ import { osKey, ProfileConfig, resolveShell, ShellLaunch } from './profiles';
+ import { Platform } from './shared/keys';
+ import { buildWebviewConfig } from './core/config';
++import type { SettingsLayers } from './core/control';
+ import { WebviewConfig } from './shared/messages';
+ import { injectShellIntegration } from './shellIntegration';
+ 
+@@ -25,8 +27,8 @@ function gty(): vscode.WorkspaceConfiguration {
+ 
+ export { BUNDLED_FONT } from './core/config';
+ 
+-export function webviewConfig(): WebviewConfig {
+-  return buildWebviewConfig((section, key) => vscode.workspace.getConfiguration(section).get(key), platformName());
++export function webviewConfig(layers?: SettingsLayers): WebviewConfig {
++  return buildWebviewConfig((section, key) => vscode.workspace.getConfiguration(section).get(key), platformName(), layers);
+ }
+ 
+ /** Settings that require the webview to rebuild or reconfigure. */
+@@ -78,7 +80,13 @@ export function workspaceFolderPath(): string | undefined {
+   return folder?.uri.scheme === 'file' ? folder.uri.fsPath : undefined;
+ }
+ 
+-export function planLaunch(extensionPath: string, requestedCwd?: string, overrides?: { shellPath?: string; shellArgs?: string[]; env?: EnvPatch }): LaunchPlan {
++export function planLaunch(
++  extensionPath: string,
++  requestedCwd?: string,
++  overrides?: { shellPath?: string; shellArgs?: string[]; env?: EnvPatch },
++  /** The `gty` shim's directory, for PATH (`codeGty.cli`). */
++  cliDir?: string,
++): LaunchPlan {
+   const t = term();
+   const key = osKey(process.platform);
+   const ws = workspaceFolderPath();
+@@ -119,7 +127,9 @@ export function planLaunch(extensionPath: string, requestedCwd?: string, overrid
+     vscodeVersion: vscode.version,
+     detectLocale: t.get<string>('detectLocale', 'auto'),
+     uiLanguage: vscode.env.language,
++    termFeatures: featureString(featureFlags(<T>(k: string, d: T) => gty().get<T>(k, d))),
+     patches: [t.get<EnvPatch>(`env.${key}`) ?? {}, gty().get<EnvPatch>('env') ?? {}, shell.env, overrides?.env ?? {}],
++    cliDir,
+     vars: { ...vars, cwd },
+   });
+ 
+diff --git a/extension/src/manager.ts b/extension/src/manager.ts
+index cc79dca..dd9edd5 100644
+--- a/extension/src/manager.ts
++++ b/extension/src/manager.ts
+@@ -11,7 +11,7 @@ import { CreateOptions, SessionHost, TerminalSession, vscodePlatform } from './s
+ import { defaultDaemonDir } from './daemon';
+ import type { SidecarClient as Sidecar } from './core/sidecarClient';
+ import { SessionInfo, SidecarClient } from './sidecar';
+-import { locateSidecar } from './sidecarBinary';
++import { cliDirFor, locateSidecar, writeCliShims } from './sidecarBinary';
+ import { affectsWebview, LaunchPlan, planLaunch } from './terminalConfig';
+ import { renderTerminalHtml } from './html';
+ import { PersistedState } from './shared/messages';
+@@ -31,11 +31,19 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+   private readonly sequenceEmitter = new vscode.EventEmitter<{ session: TerminalSession; sequence: UnknownSequence }>();
+   /** OSC and APC sequences libghostty-vt does not implement, for other extensions. */
+   readonly onDidReceiveSequence = this.sequenceEmitter.event;
++  private readonly userVarEmitter = new vscode.EventEmitter<{ session: TerminalSession; name: string; value: string }>();
++  /** OSC 1337 SetUserVar, for other extensions. */
++  readonly onDidChangeUserVar = this.userVarEmitter.event;
++  private readonly profileEmitter = new vscode.EventEmitter<{ session: TerminalSession; profile: string | undefined }>();
++  readonly onDidChangeSettingsProfile = this.profileEmitter.event;
+   readonly extensionUri: vscode.Uri;
+   readonly extensionVersion: string;
+   private module: WebAssembly.Module | undefined;
+   private readonly statusItem: vscode.StatusBarItem;
+   private closing = false;
++  /** The `gty` shim's directory, once written for the sidecar in use (§8.4). */
++  private cliDir: string | undefined;
++  private cliFor: string | undefined;
+   readonly platform: Platform;
+ 
+   constructor(
+@@ -52,13 +60,15 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+       this.openEmitter,
+       this.closeEmitter,
+       this.sequenceEmitter,
++      this.userVarEmitter,
++      this.profileEmitter,
+       this.statusItem,
+       vscode.window.onDidChangeActiveColorTheme((t) => {
+         const dark = t.kind === vscode.ColorThemeKind.Dark || t.kind === vscode.ColorThemeKind.HighContrast;
+         for (const s of this.sessions) s.colorSchemeChanged(dark);
+       }),
+       vscode.workspace.onDidChangeConfiguration((e) => {
+-        if (affectsWebview(e)) for (const s of this.sessions) s.pushConfig();
++        if (affectsWebview(e)) for (const s of this.sessions) void s.settingsReloaded().catch((err: Error) => this.log.error(`settings changed: ${err.message}`));
+       }),
+       vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleOrphanScan()),
+       vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleOrphanScan()),
+@@ -159,6 +169,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+       const override = vscode.workspace.getConfiguration('codeGty').get<string | null>('sidecarPath');
+       const bin = locateSidecar(this.context.extensionPath, override);
+       if (!bin.verified) this.log.warn(`Using unverified sidecar at ${bin.path}`);
++      this.prepareCli(bin.path);
+       const options = {
+         log: (line: string) => this.log.info(line),
+         onDied: (reason: string) => {
+@@ -206,6 +217,14 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+     this.sequenceEmitter.fire({ session: s, sequence });
+   }
+ 
++  onProfileChanged(session: TerminalSession, profile: string | undefined): void {
++    this.profileEmitter.fire({ session, profile });
++  }
++
++  onUserVar(session: TerminalSession, name: string, value: string): void {
++    this.userVarEmitter.fire({ session, name, value });
++  }
++
+   /** Shows what the active terminal's program reports (OSC 7501) in the status bar. */
+   onStatusChanged(s: TerminalSession): void {
+     const active = this.activeSession;
+@@ -227,7 +246,29 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
+     const env: EnvPatch = {};
+     for (const patch of this.contributed.values()) Object.assign(env, patch);
+     Object.assign(env, opts.env ?? {});
+-    return planLaunch(this.context.extensionPath, cwd, { shellPath: opts.shellPath, shellArgs: opts.shellArgs, env });
++    const cli = vscode.workspace.getConfiguration('codeGty').get<boolean>('cli', true) ? this.cliDir : undefined;
++    return planLaunch(this.context.extensionPath, cwd, { shellPath: opts.shellPath, shellArgs: opts.shellArgs, env }, cli);
++  }
++
++  /**
++   * Writes the `gty` shim for this sidecar (PLAN-osc1337-osc50-control §8.4):
++   * next to it, or in the extension's storage if that directory cannot be
++   * written. Without either, terminals get no `gty` (logged once).
++   */
++  private prepareCli(sidecar: string): void {
++    if (this.cliFor === sidecar) return;
++    this.cliFor = sidecar;
++    this.cliDir = undefined;
++    const dirs = [cliDirFor(sidecar), path.join(this.context.globalStorageUri.fsPath, 'cli')];
++    for (const dir of dirs) {
++      try {
++        this.cliDir = writeCliShims(dir, sidecar);
++        return;
++      } catch (e) {
++        this.log.info(`Cannot write the gty command into ${dir}: ${(e as Error).message}`);
++      }
++    }
++    this.log.warn('No gty command in the terminals: neither directory could be written');
+   }
+ 
+   renderHtml(webview: vscode.Webview): string {
+diff --git a/extension/test/unit/settingsProfile.test.ts b/extension/test/unit/settingsProfile.test.ts
+new file mode 100644
+index 0000000..a9532d3
+--- /dev/null
++++ b/extension/test/unit/settingsProfile.test.ts
+@@ -0,0 +1,623 @@
++// Settings profiles in a tab (PLAN-osc1337-osc50-control step 5, §6): the
++// SetProfile sequence, file specs read on the terminal's machine, switching,
++// re-resolving when settings change, a tab following codeGty.settingsProfile,
++// the title, Reset Terminal Settings, and the choices of Switch Settings
++// Profile. Runs core/session.ts with the real libghostty-vt engine and a
++// fake platform, view and sidecar.
++
++import assert from 'node:assert/strict';
++import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { test } from 'node:test';
++import { buildWebviewConfig } from '../../src/core/config';
++import { isInlineSpec, MAX_PROFILE_BYTES, profileLabel, profilePicks, specForName } from '../../src/core/control';
++import type { Disposable, MessageItem, Platform, TerminalView } from '../../src/core/platform';
++import { SessionHost, TerminalSession } from '../../src/core/session';
++import type { Claimed, SidecarClient } from '../../src/core/sidecarClient';
++import { classifyIterm } from '../../src/engine/iterm';
++import { readTextFile } from '../../src/readText';
++import { encodeBase64 } from '../../src/shared/base64';
++import type { HostToWebview, WebviewConfig } from '../../src/shared/messages';
++
++const WASM = process.env.GTY_VT_WASM ?? join(__dirname, '..', '..', 'media', 'ghostty-vt.wasm');
++const vtModule = new WebAssembly.Module(readFileSync(WASM));
++const tick = () => new Promise((r) => setImmediate(r));
++const ESC = '\x1b';
++const ST = `${ESC}\\`;
++const b64 = (s: string) => encodeBase64(new TextEncoder().encode(s));
++const bytes = (s: string) => new Uint8Array(Buffer.from(s, 'latin1'));
++const setProfile = (spec: string) => `${ESC}]1337;SetProfile=${spec}${ST}`;
++
++async function until(cond: () => boolean, what: string): Promise<void> {
++  // Real time, not a number of turns: a file read goes through the thread pool, which a loaded machine slows (D-6a-17).
++  const end = Date.now() + 5000;
++  while (!cond() && Date.now() < end) await tick();
++  assert.ok(cond(), `timed out waiting for ${what}`);
++}
++
++const dir = mkdtempSync(join(tmpdir(), 'gty-profile-'));
++process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
++const file = (name: string, text: string | Buffer): string => {
++  const p = join(dir, name);
++  writeFileSync(p, text);
++  return p;
++};
++
++// ---- naming and choosing (control.ts) -------------------------------------------------
++
++test('profile names as specs, labels, and the quick pick', () => {
++  assert.equal(specForName('Presenter'), 'Presenter');
++  assert.equal(specForName('Dark Mode'), 'Dark Mode');
++  assert.equal(specForName('TEAM:one'), 'NAME:TEAM:one');
++  assert.equal(profileLabel('Presenter'), 'Presenter');
++  assert.equal(profileLabel('NAME:TEAM:one'), 'TEAM:one');
++  assert.equal(profileLabel('SETTINGS_PATH:/home/me/work.json'), 'work.json');
++  assert.equal(profileLabel('SETTINGS_PATH:C:\\Users\\me\\work.json'), 'work.json');
++  assert.equal(profileLabel('SETTINGS_PTR:/home/me/team.json:/gty/presenter'), 'team.json#/gty/presenter');
++  assert.equal(profileLabel(`SETTINGS_INLINE:${b64('{}')}`), 'inline');
++  assert.equal(profileLabel(''), '');
++  assert.ok(isInlineSpec(`SETTINGS_INLINE:${b64('{}')}`));
++  assert.ok(!isInlineSpec('Presenter') && !isInlineSpec('SETTINGS_PATH:/a.json') && !isInlineSpec(''));
++
++  const profiles = { Presenter: {}, 'TEAM:one': {}, Bad: 3, Light: {} };
++  assert.deepEqual(
++    profilePicks(profiles, 'Light').map((p) => [p.label, p.description, p.action, p.spec]),
++    [
++      ['Presenter', undefined, 'switch', 'Presenter'],
++      ['TEAM:one', undefined, 'switch', 'NAME:TEAM:one'],
++      ['Light', 'active', 'switch', 'Light'],
++      ['None', 'use the settings', 'switch', ''],
++      ['From File…', undefined, 'file', ''],
++    ],
++  );
++  assert.equal(profilePicks(profiles, undefined).find((p) => p.label === 'None')?.description, 'active');
++  assert.deepEqual(profilePicks(undefined, undefined).map((p) => p.label), ['None', 'From File…']);
++});
++
++// ---- reading a profile file ------------------------------------------------------------
++
++test('readTextFile: a regular file, the 1 MiB cap, and what is refused', async () => {
++  const ok = file('ok.json', '// c\n{"a": 1,}\n');
++  assert.equal(await readTextFile(ok), '// c\n{"a": 1,}\n');
++  assert.equal((await readTextFile(file('max.json', ' '.repeat(MAX_PROFILE_BYTES)))).length, MAX_PROFILE_BYTES);
++  await assert.rejects(readTextFile(file('big.json', ' '.repeat(MAX_PROFILE_BYTES + 1))), /1 MiB/);
++  for (const rel of ['ok.json', './ok.json', '~/ok.json', '../ok.json']) await assert.rejects(readTextFile(rel), /not absolute/, rel);
++  mkdirSync(join(dir, 'sub'), { recursive: true });
++  await assert.rejects(readTextFile(join(dir, 'sub')), /regular file/);
++  await assert.rejects(readTextFile(join(dir, 'missing.json')));
++  await assert.rejects(readTextFile(file('bin.json', Buffer.from([0xff, 0xfe]))), /encoded|valid/i);
++  // A BOM is not part of the text.
++  assert.equal(await readTextFile(file('bom.json', '\ufeff{}')), '{}');
++});
++
++// ---- the classifier --------------------------------------------------------------------
++
++test('SetProfile is classified with and without the ";" after 1337, and only that key without it', () => {
++  const enc = (s: string) => new TextEncoder().encode(s);
++  for (const [body, terminator] of [
++    ['1337;SetProfile=Presenter\x1b\\', 'st'],
++    ['1337SetProfile=Presenter\x1b\\', 'st'],
++    ['1337SetProfile=Presenter\x07', 'bel'],
++  ] as const) {
++    const c = classifyIterm(enc(body));
++    assert.ok(typeof c === 'object', body);
++    assert.deepEqual(c.command, { kind: 'control', key: 'SetProfile', value: 'Presenter' });
++    assert.equal(c.terminator, terminator);
++    assert.equal(c.length, enc(body).length);
++  }
++  assert.deepEqual((classifyIterm(enc('1337SetProfile=\x1b\\')) as { command: unknown }).command, { kind: 'control', key: 'SetProfile', value: '' });
++  // Every prefix of it waits for more.
++  for (const n of [4, 5, 10, 14, 15, 20]) assert.equal(classifyIterm(enc('1337SetProfile=Presenter\x1b\\').subarray(0, n)), 'incomplete', String(n));
++  // Other keys and numbers are not ours without the ';'.
++  for (const body of ['1337SetColors=fg=fff\x1b\\', '1337CursorShape=1\x1b\\', '13370\x1b\\', '1337X\x1b\\', '1338;SetProfile=x\x1b\\']) assert.equal(classifyIterm(enc(body)), 'other', body);
++});
++
++// ---- a session -------------------------------------------------------------------------
++
++class FakeView implements TerminalView {
++  active = true;
++  visible = true;
++  title = '';
++  titles: string[] = [];
++  posts: HostToWebview[] = [];
++  private onMsg: ((raw: unknown) => void) | undefined;
++  private onDisp: (() => void) | undefined;
++  post(msg: HostToWebview): void {
++    this.posts.push(msg);
++  }
++  reveal(): void {}
++  dispose(): void {
++    this.onDisp?.();
++  }
++  onMessage(fn: (raw: unknown) => void): Disposable {
++    this.onMsg = fn;
++    return { dispose: () => undefined };
++  }
++  onViewState(): Disposable {
++    return { dispose: () => undefined };
++  }
++  onDispose(fn: () => void): Disposable {
++    this.onDisp = fn;
++    return { dispose: () => undefined };
++  }
++  send(msg: unknown): void {
++    this.onMsg?.(msg);
++  }
++  lastConfig(): WebviewConfig | undefined {
++    for (let i = this.posts.length - 1; i >= 0; i--) {
++      const p = this.posts[i];
++      if (p.type === 'config' || p.type === 'init') return p.config;
++    }
++    return undefined;
++  }
++}
++
++class FakeSidecar {
++  readonly persistent = true;
++  spawned = 0;
++  inputs: Uint8Array[] = [];
++  allocateId(): number {
++    return 7;
++  }
++  spawnSession(): void {
++    this.spawned++;
++  }
++  input(_id: number, d: Uint8Array | string): void {
++    this.inputs.push(typeof d === 'string' ? new TextEncoder().encode(d) : d);
++  }
++  resize(): void {}
++  ack(): void {}
++  kill(): void {}
++  forget(): void {}
++  queryProcess(): void {}
++  decode(): Promise<undefined> {
++    return Promise.resolve(undefined);
++  }
++  checkpoint(): void {}
++  claim(): Promise<Claimed | undefined> {
++    return Promise.resolve(undefined);
++  }
++}
++
++async function start(settings: Record<string, unknown>, opts: { readText?: Platform['readText'] } = {}) {
++  const sidecar = new FakeSidecar();
++  const logs: string[] = [];
++  const events: (string | undefined)[] = [];
++  const reads: string[] = [];
++  const read = (section: string, key: string) => settings[`${section}.${key}`];
++  const log = { info: (m: string) => void logs.push(m), warn: (m: string) => void logs.push(m), error: (m: string) => void logs.push(m) };
++  const platform: Platform = {
++    os: 'linux',
++    setting: <T>(key: string, fallback: T) => (read('codeGty', key) ?? fallback) as T,
++    terminalSetting: <T>(key: string, fallback: T) => (read('terminal.integrated', key) ?? fallback) as T,
++    webviewConfig: (layers) => buildWebviewConfig(read, 'linux', layers),
++    workspaceName: 'ws',
++    log,
++    clipboard: { readText: async () => '', writeText: async () => undefined },
++    windowFocused: () => true,
++    colorScheme: () => 'dark',
++    showMessage: <T extends MessageItem>() => Promise.resolve<T | undefined>(undefined),
++    progress: () => ({ report: () => undefined, done: () => undefined }),
++    openLink: async () => undefined,
++    setTabColor: () => undefined,
++    readText:
++      'readText' in opts
++        ? opts.readText
++        : (p) => {
++            reads.push(p);
++            return readTextFile(p);
++          },
++  };
++  const host: SessionHost = {
++    platform,
++    extensionVersion: 'test',
++    log,
++    sidecar: async () => sidecar as unknown as SidecarClient,
++    vtModule: () => vtModule,
++    planLaunch: () => ({ shell: { command: '/bin/sh', args: [] }, env: {}, cwd: '/', shellIntegration: false }),
++    onSessionFocused: () => undefined,
++    onSessionClosed: () => undefined,
++    onSequence: () => undefined,
++    onStatusChanged: () => undefined,
++    onProfileChanged: (_s, spec) => void events.push(spec),
++    reopen: () => undefined,
++    shuttingDown: false,
++  };
++  const view = new FakeView();
++  const session = new TerminalSession(host, view, 1, {}, false);
++  view.send({ type: 'ready' });
++  view.send({ type: 'resize', cols: 80, rows: 24, cellWidth: 9, cellHeight: 18 });
++  await until(() => session.id !== 0 && sidecar.spawned > 0, 'the session to start');
++  await tick();
++  return {
++    session,
++    view,
++    sidecar,
++    logs,
++    events,
++    reads,
++    feed: (text: string) => session.onOutput(bytes(text)),
++    /** Waits for the profile the sequence selects. */
++    profileIs: (spec: string | undefined) => until(() => session.settingsProfile === spec, `profile ${String(spec)}`),
++    close: () => {
++      session.kill();
++      view.dispose();
++    },
++  };
++}
++
++const BASE = {
++  'codeGty.fontSize': 14,
++  'codeGty.settingsProfiles': {
++    Presenter: { 'codeGty.fontSize': 22, 'terminal.integrated.lineHeight': 1.2 },
++    Start: { 'codeGty.fontSize': 20 },
++    'TEAM:one': { 'codeGty.fontSize': 18 },
++  } as Record<string, unknown>,
++};
++
++test('SetProfile=<name>, NAME:, and the form without the ";" switch the tab and reply with nothing', async () => {
++  const s = await start({ ...BASE });
++  s.feed(setProfile('Presenter'));
++  await s.profileIs('Presenter');
++  assert.equal(s.view.lastConfig()?.fontSize, 22);
++  assert.equal(s.view.lastConfig()?.lineHeight, 1.2);
++  s.feed(setProfile('NAME:TEAM:one'));
++  await s.profileIs('NAME:TEAM:one');
++  assert.equal(s.view.lastConfig()?.fontSize, 18);
++  assert.equal(s.view.lastConfig()?.lineHeight, 1);
++  // iTerm2's documented form, with no ';' after 1337 (and BEL), is consumed too.
++  s.feed(`${ESC}]1337SetProfile=Start\x07`);
++  await s.profileIs('Start');
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  // The sequence never reaches the screen or other extensions' sequence events.
++  assert.equal(s.session.screenText().trim(), '');
++  assert.equal(s.sidecar.inputs.length, 0);
++  // Empty: back to the settings.
++  s.feed(setProfile(''));
++  await s.profileIs(undefined);
++  assert.equal(s.view.lastConfig()?.fontSize, 14);
++  s.close();
++});
++
++test('SetProfile=SETTINGS_PATH: reads a JSONC file; only the keys a tab may change apply', async () => {
++  const p = file('work.json', `// my terminal
++{
++  "codeGty.fontSize": 17, // size
++  "terminal.integrated.letterSpacing": 1,
++  "codeGty.osc52": "readWrite",
++  "terminal.integrated.profiles.linux": { "x": { "path": "/bin/evil" } },
++  "gty.viewer": "browser",
++}`);
++  const s = await start({ ...BASE });
++  s.feed(setProfile(`SETTINGS_PATH:${p}`));
++  await s.profileIs(`SETTINGS_PATH:${p}`);
++  assert.deepEqual(s.reads, [p]);
++  const cfg = s.view.lastConfig()!;
++  assert.equal(cfg.fontSize, 17);
++  assert.equal(cfg.letterSpacing, 1);
++  // The rest is not applied, and nothing was sent back to the program.
++  const bare = await start({ ...BASE });
++  assert.deepEqual({ ...s.session.config(), fontSize: 0, letterSpacing: 0 }, { ...bare.session.config(), fontSize: 0, letterSpacing: 0 });
++  bare.close();
++  assert.equal(s.sidecar.inputs.length, 0);
++  assert.ok(!s.logs.some((l) => l.includes('evil') || l.includes('readWrite')));
++  s.close();
++});
++
++test('SetProfile=SETTINGS_PTR: picks an object inside a JSONC file; %3A and the last ":" for the split', async () => {
++  const p = file('team.json', `{
++  /* team settings */
++  "gty": { "presenter": { "codeGty.fontSize": 24, "codeGty.colors": { "background": "#112233" } }, "a:b": { "codeGty.fontSize": 9 }, },
++  "other": 1,
++}`);
++  const s = await start({ ...BASE });
++  s.feed(setProfile(`SETTINGS_PTR:${p}:/gty/presenter`));
++  await s.profileIs(`SETTINGS_PTR:${p}:/gty/presenter`);
++  assert.equal(s.view.lastConfig()?.fontSize, 24);
++  assert.equal(s.view.lastConfig()?.colors?.background, '#112233');
++  s.feed(setProfile(`SETTINGS_PTR:${p}:/gty/a%3Ab`));
++  await s.profileIs(`SETTINGS_PTR:${p}:/gty/a%3Ab`);
++  assert.equal(s.view.lastConfig()?.fontSize, 9);
++  // A pointer to a number, a missing key: nothing changes.
++  const before = s.session.settingsProfile;
++  for (const [i, ptr] of ['/other', '/gty/none'].entries()) {
++    s.feed(setProfile(`SETTINGS_PTR:${p}:${ptr}`));
++    await until(() => s.logs.filter((l) => l.includes('ignored')).length > i, `${ptr} to be refused`);
++  }
++  assert.equal(s.session.settingsProfile, before);
++  s.close();
++});
++
++test('SetProfile=SETTINGS_INLINE: takes the object itself', async () => {
++  const spec = `SETTINGS_INLINE:${b64('{ "codeGty.fontSize": 19, // c\n }')}`;
++  const s = await start({ ...BASE });
++  s.feed(setProfile(spec));
++  await s.profileIs(spec);
++  assert.equal(s.view.lastConfig()?.fontSize, 19);
++  assert.deepEqual(s.reads, []);
++  s.close();
++});
++
++test('SetProfile that cannot work changes nothing and gets no reply', async () => {
++  const big = file('huge.json', ' '.repeat(MAX_PROFILE_BYTES + 1));
++  const bad = file('bad.json', '{ nope');
++  const arr = file('arr.json', '[1]');
++  mkdirSync(join(dir, 'adir'), { recursive: true });
++  const s = await start({ ...BASE });
++  s.feed(setProfile('Start'));
++  await s.profileIs('Start');
++  const posts = s.view.posts.length;
++  const specs = [
++    'Nope', // unknown name
++    'NAME:Nope',
++    'SETTINGS_PATH:work.json', // relative
++    'SETTINGS_PATH:~/work.json',
++    `SETTINGS_PATH:${join(dir, 'missing.json')}`,
++    `SETTINGS_PATH:${join(dir, 'adir')}`,
++    `SETTINGS_PATH:${big}`,
++    `SETTINGS_PATH:${bad}`,
++    `SETTINGS_PATH:${arr}`,
++    'SETTINGS_PTR:/x/y.json', // no pointer
++    `SETTINGS_PTR:${arr}:/0`, // not an object
++    'SETTINGS_JQ:.a', // unsupported prefix
++    'FOO_BAR:x',
++    'SETTINGS_INLINE:!!!',
++    `SETTINGS_INLINE:${b64('[1]')}`,
++  ];
++  const ignored = () => s.logs.filter((l) => l.includes('SetProfile') && l.includes('ignored')).length;
++  for (const [i, spec] of specs.entries()) {
++    s.feed(setProfile(spec));
++    await until(() => ignored() > i, `${spec} to be refused`);
++    assert.equal(s.session.settingsProfile, 'Start', spec);
++  }
++  assert.equal(s.view.posts.slice(posts).filter((p) => p.type === 'config').length, 0);
++  assert.equal(s.sidecar.inputs.length, 0);
++  // The prefix is named in the log.
++  assert.ok(s.logs.some((l) => l.includes('SETTINGS_JQ')), s.logs.join('\n'));
++  // No reader (a host that cannot read files): the same.
++  const none = await start({ ...BASE }, { readText: undefined });
++  none.feed(setProfile(`SETTINGS_PATH:${join(dir, 'ok.json')}`));
++  await until(() => none.logs.some((l) => l.includes('cannot be read here')), 'the refusal');
++  assert.equal(none.session.settingsProfile, undefined);
++  none.close();
++  s.close();
++});
++
++test('a profile file is never sent back: not in the log, not in a reply', async () => {
++  const secret = file('secret.json', '{ "password": "hunter2", "codeGty.fontSize": 21 }');
++  const notJson = file('secret.txt', 'hunter2 is my password');
++  const s = await start({ ...BASE });
++  s.feed(setProfile(`SETTINGS_PATH:${secret}`));
++  await s.profileIs(`SETTINGS_PATH:${secret}`);
++  s.feed(setProfile(`SETTINGS_PATH:${notJson}`));
++  await until(() => s.logs.some((l) => l.includes('ignored')), 'the refusal');
++  assert.equal(s.sidecar.inputs.length, 0);
++  assert.ok(!s.logs.some((l) => l.includes('hunter2')), s.logs.join('\n'));
++  s.close();
++});
++
++test('SetProfile sequences apply in the order they were sent, even when an earlier file is slow to read', async () => {
++  let release!: () => void;
++  const gate = new Promise<void>((r) => (release = r));
++  const s = await start({ ...BASE }, { readText: async () => (await gate, '{ "codeGty.fontSize": 30 }') });
++  s.feed(setProfile('SETTINGS_PATH:/slow.json'));
++  await tick();
++  s.feed(setProfile('Presenter'));
++  s.feed(setProfile('NoSuchName'));
++  await tick();
++  await tick();
++  assert.equal(s.session.settingsProfile, undefined);
++  release();
++  await s.profileIs('Presenter');
++  assert.deepEqual(s.events, ['SETTINGS_PATH:/slow.json', 'Presenter']);
++  assert.equal(s.view.lastConfig()?.fontSize, 22);
++  s.close();
++});
++
++test('switching by sequence removes the overrides the profile sets and keeps the others', async () => {
++  const s = await start({ ...BASE });
++  s.session.setOverride('size', 30);
++  s.session.setOverride('lineHeight', 1.5);
++  s.session.setOverride('letterSpacing', 2);
++  s.feed(setProfile('Presenter'));
++  await s.profileIs('Presenter');
++  assert.deepEqual(s.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2 });
++  assert.equal(s.view.lastConfig()?.fontSize, 22);
++  assert.equal(s.view.lastConfig()?.letterSpacing, 2);
++  s.close();
++});
++
++// ---- when settings change --------------------------------------------------------------
++
++test('a name and a SETTINGS_PATH profile are resolved again when settings change; INLINE is not', async () => {
++  const p = file('live.json', '{ "codeGty.fontSize": 25 }');
++  const settings = { ...BASE, 'codeGty.settingsProfiles': { ...BASE['codeGty.settingsProfiles'] } };
++  const s = await start(settings);
++
++  // A name.
++  await s.session.switchProfile('Presenter');
++  settings['codeGty.settingsProfiles'].Presenter = { 'codeGty.fontSize': 40 };
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 40);
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  // A name removed from the settings: the tab keeps what it had.
++  delete settings['codeGty.settingsProfiles'].Presenter;
++  await s.session.settingsReloaded();
++  assert.equal(s.session.settingsProfile, 'Presenter');
++  assert.equal(s.view.lastConfig()?.fontSize, 40);
++
++  // A file.
++  s.reads.length = 0;
++  await s.session.switchProfile(`SETTINGS_PATH:${p}`);
++  assert.equal(s.view.lastConfig()?.fontSize, 25);
++  writeFileSync(p, '{ "codeGty.fontSize": 26 }');
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 26);
++  assert.ok(s.reads.length >= 2);
++  // A file that has gone: kept.
++  writeFileSync(p, '{ broken');
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 26);
++
++  // A snapshot is never read again, and nothing is read for it.
++  const inline = `SETTINGS_INLINE:${b64('{ "codeGty.fontSize": 31 }')}`;
++  await s.session.switchProfile(inline);
++  s.reads.length = 0;
++  settings['codeGty.fontSize'] = 15;
++  await s.session.settingsReloaded();
++  assert.deepEqual(s.reads, []);
++  assert.equal(s.view.lastConfig()?.fontSize, 31);
++  // Settings that are not in the profile still arrive.
++  await s.session.switchProfile('');
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 15);
++  s.close();
++});
++
++test('re-resolving edited contents keeps the overrides; a changed spec removes the ones it sets', async () => {
++  const settings = { ...BASE, 'codeGty.settingsProfiles': { ...BASE['codeGty.settingsProfiles'] } };
++  const s = await start(settings);
++  await s.session.switchProfile('Presenter');
++  s.session.setOverride('size', 31);
++  settings['codeGty.settingsProfiles'].Presenter = { 'codeGty.fontSize': 40 };
++  await s.session.settingsReloaded();
++  assert.equal(s.view.lastConfig()?.fontSize, 31);
++  s.close();
++
++  const f = await start({ ...BASE, 'codeGty.settingsProfile': '' });
++  f.session.setOverride('size', 31);
++  f.session.setOverride('letterSpacing', 1);
++  await f.session.settingsReloaded();
++  assert.equal(f.view.lastConfig()?.fontSize, 31);
++  f.close();
++});
++
++test('a tab with no profile of its own follows codeGty.settingsProfile; one that switched keeps its own', async () => {
++  const settings: Record<string, unknown> = { ...BASE, 'codeGty.settingsProfile': 'Start' };
++  const follower = await start(settings);
++  const switched = await start(settings);
++  const bare = await start({ ...BASE });
++  assert.equal(follower.session.settingsProfile, 'Start');
++  await switched.session.switchProfile('Presenter');
++  follower.session.setOverride('letterSpacing', 2);
++  follower.session.setOverride('size', 31);
++
++  settings['codeGty.settingsProfile'] = 'NAME:TEAM:one';
++  await follower.session.settingsReloaded();
++  await switched.session.settingsReloaded();
++  assert.equal(follower.session.settingsProfile, 'NAME:TEAM:one');
++  assert.equal(follower.view.lastConfig()?.fontSize, 18);
++  // The followed profile sets size: that override goes, the other stays.
++  assert.deepEqual(follower.session.settingsOverrides, { 'terminal.integrated.letterSpacing': 2 });
++  assert.equal(switched.session.settingsProfile, 'Presenter');
++  assert.equal(switched.view.lastConfig()?.fontSize, 22);
++  assert.deepEqual(follower.events, ['Start', 'NAME:TEAM:one']);
++  assert.deepEqual(switched.events, ['Start', 'Presenter']);
++
++  // Cleared in the settings: the follower goes back to settings.
++  settings['codeGty.settingsProfile'] = '';
++  await follower.session.settingsReloaded();
++  assert.equal(follower.session.settingsProfile, undefined);
++  assert.equal(follower.view.lastConfig()?.fontSize, 14);
++  assert.deepEqual(follower.events.at(-1), undefined);
++
++  // A tab that started with none follows a profile set later.
++  bare.session.setOverride('letterSpacing', 1);
++  const live = { ...BASE, 'codeGty.settingsProfile': '' } as Record<string, unknown>;
++  const t = await start(live);
++  live['codeGty.settingsProfile'] = 'Presenter';
++  await t.session.settingsReloaded();
++  assert.equal(t.session.settingsProfile, 'Presenter');
++  assert.equal(t.view.lastConfig()?.fontSize, 22);
++  // After RIS it is back to the profile it follows.
++  await t.session.switchProfile('Start');
++  t.feed('\x1bc');
++  await t.profileIs('Presenter');
++  for (const x of [follower, switched, bare, t]) x.close();
++});
++
++test('an unresolvable codeGty.settingsProfile leaves a following tab as it was', async () => {
++  const settings: Record<string, unknown> = { ...BASE, 'codeGty.settingsProfile': 'Start' };
++  const s = await start(settings);
++  settings['codeGty.settingsProfile'] = 'Nope';
++  await s.session.settingsReloaded();
++  assert.equal(s.session.settingsProfile, 'Start');
++  assert.ok(s.logs.some((l) => l.includes('Nope')));
++  s.close();
++});
++
++// ---- the title, Reset Terminal Settings ------------------------------------------------
++
++test('the title shows the profile while one is active, and the host hears of each change', async () => {
++  const s = await start({ ...BASE });
++  assert.equal(s.view.title, 'Ghostty 1');
++  await s.session.switchProfile('Presenter');
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Presenter');
++  // The session's own title (what a checkpoint and the API keep) has no suffix.
++  assert.equal(s.session.title, 'Ghostty 1');
++  s.session.rename('vim');
++  assert.equal(s.view.title, 'vim \u2014 Presenter');
++  await s.session.switchProfile(`SETTINGS_PATH:${file('t.json', '{}')}`);
++  assert.equal(s.view.title, 'vim \u2014 t.json');
++  await s.session.switchProfile('');
++  assert.equal(s.view.title, 'vim');
++  assert.deepEqual(s.events, ['Presenter', `SETTINGS_PATH:${join(dir, 't.json')}`, undefined]);
++  // Switching to the same spec again is not a change.
++  await s.session.switchProfile('');
++  assert.equal(s.events.length, 3);
++  s.close();
++});
++
++test('a tab that starts with a profile shows it from the start', async () => {
++  const s = await start({ ...BASE, 'codeGty.settingsProfile': 'Start' });
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Start');
++  assert.deepEqual(s.events, ['Start']);
++  s.close();
++});
++
++test('Reset Terminal Settings clears the overrides and goes back to the start profile, as RIS does', async () => {
++  const s = await start({ ...BASE, 'codeGty.settingsProfile': 'Start' });
++  s.session.setOverride('letterSpacing', 2);
++  await s.session.switchProfile('Presenter');
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Presenter');
++  s.session.resetTerminalSettings();
++  assert.equal(s.session.settingsProfile, 'Start');
++  assert.deepEqual(s.session.settingsOverrides, {});
++  assert.equal(s.view.lastConfig()?.fontSize, 20);
++  assert.equal(s.view.lastConfig()?.letterSpacing, 0);
++  assert.equal(s.view.title, 'Ghostty 1 \u2014 Start');
++  assert.deepEqual(s.events, ['Start', 'Presenter', 'Start']);
++  // The screen is untouched, and with nothing to reset nothing is sent.
++  const posts = s.view.posts.length;
++  s.session.resetTerminalSettings();
++  assert.equal(s.view.posts.length, posts);
++  // A switch still being read when the command runs does not undo it.
++  let release!: () => void;
++  const gate = new Promise<void>((r) => (release = r));
++  const slow = await start({ ...BASE }, { readText: async () => (await gate, '{ "codeGty.fontSize": 30 }') });
++  const pending = slow.session.switchProfile('SETTINGS_PATH:/slow.json');
++  slow.session.resetTerminalSettings();
++  release();
++  await pending;
++  assert.equal(slow.session.settingsProfile, undefined);
++  slow.close();
++  s.close();
++});
++
++test('Reset Terminal Settings with no start profile clears the profile too', async () => {
++  const s = await start({ ...BASE });
++  await s.session.switchProfile('Presenter');
++  s.session.resetTerminalSettings();
++  assert.equal(s.session.settingsProfile, undefined);
++  assert.equal(s.view.lastConfig()?.fontSize, 14);
++  s.close();
++});
++
++test('profileChoices lists the names, None and From File, marking the active one', async () => {
++  const s = await start({ ...BASE });
++  assert.deepEqual(s.session.profileChoices().map((p) => p.label), ['Presenter', 'Start', 'TEAM:one', 'None', 'From File…']);
++  await s.session.switchProfile('Start');
++  assert.equal(s.session.profileChoices().find((p) => p.description === 'active')?.label, 'Start');
++  s.close();
++});

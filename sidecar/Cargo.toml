@@ -1,6 +1,6 @@
 [package]
 name = "gty-sidecar"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "PTY broker for the code-gty VS Code extension"
 license = "MIT"
@@ -21,7 +21,11 @@ getrandom = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "pnm", "qoi"] }
 portable-pty = "0.9.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: settings.json keeps the user's key order when gty writes it.
+serde_json = { version = "1", features = ["preserve_order"] }
+# HMAC-SHA256 for signed saves (`gty … --persist`, PLAN-osc1337-osc50-control §9.1).
+hmac = "0.13"
+sha2 = "0.11"
 wasmi = { version = "2.0.3", default-features = false, features = ["std", "simd", "validate", "auto-dispatch"] }
 # The `native` feature only (see below).
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }

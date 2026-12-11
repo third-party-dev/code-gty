@@ -1,0 +1,14 @@
+=== G-ts (2026-12-10T12:00:12+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 10s
+
+=== G-docker-unit (2026-12-10T12:00:12+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 3s
+
+=== G-docker-conf (2026-12-10T12:00:12+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-conformance .
+GATE G-docker-conf PASS rc=0 169s
+
+=== test-diff check: no tracked test lines removed; untracked tests from steps 1-5 unchanged; no .skip/todo/#[ignore]. PASS
+=== dependency check: package-lock, Cargo.* unchanged; package.json gains codeGty.programSettings. PASS

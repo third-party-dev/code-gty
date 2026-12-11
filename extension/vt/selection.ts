@@ -26,7 +26,7 @@ export interface Coord {
   y: number;
 }
 
-function writePoint(vt: Vt, p: number, space: PointSpace, c: Coord): void {
+export function writePoint(vt: Vt, p: number, space: PointSpace, c: Coord): void {
   const dv = vt.dv;
   dv.setInt32(p + S.GhosttyPoint.f.tag, TAG[space], true);
   const v = p + S.GhosttyPoint.f.value + S.GhosttyPointValue.f.coordinate;

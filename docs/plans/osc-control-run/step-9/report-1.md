@@ -1,0 +1,29 @@
+## Report (step 9, attempt 1, step agent sonnet / high)
+- status: DONE
+- files:
+  - created: extension/vt/tracked.ts, extension/vt/annotations.ts, extension/test/unit/annotations.test.ts, extension/test/conformance/annotations.test.ts
+  - changed: extension/vt/selection.ts (only `writePoint` now exported), extension/src/engine/iterm.ts (`parseAnnotation`), extension/src/shared/messages.ts (`AnnotationItem`, HostToWebview `annotations`), extension/src/core/session.ts, extension/term/terminal.ts, extension/term/renderer.ts, extension/webview/main.ts, extension/media/webview.css (`.gty-tooltip`), extension/test/webview/webview.test.ts (4 tests appended)
+  - build output rewritten by `npm run build` (D-1-23): extension/media/webview.js(.map), extension/dist/ (gitignored), app/assets/app.js(.map). webview.js now 235,603 bytes (budget 250,000, unchanged).
+  - not touched: the plan, docs/plans/, termseq.py, gty-linux-x64, dist/, termseq-expected.json.
+- tests added or changed: no existing test changed, skipped or loosened.
+  - unit annotations.test.ts (21): parser (three forms, `|` in the message, caps, controls/bidi removed, classifier split across chunks); tracked refs on a real terminal (scroll, reflow, ED/EL leave them; CSI 3 J, RIS, scrollback trim empty them); AnnotationSet (FIFO cap, replace by id, prune, current column); geometry (`segmentsInView`, `trimToInk`); session with real engine: message once, rate limit (real time), notifications off, forms 2 and 3, alt screen ignored, 256 cap with `remove` ids, re-send to a new webview with `fromBottom`, not in checkpoint or after claim, host/mirror agreement through scroll, resize and RIS.
+  - conformance annotations.test.ts (5, real sidecar): termseq osc1337_annotation and osc1337_annotation_hidden effects, the three forms, a 400-annotation flood capped at 256 with re-send to a late page, RIS and alt screen.
+  - webview (Chromium, Firefox, WebKit in Docker), 4: dotted underline pixels, hover tooltip, note follows text into history; RIS and alt-screen hide/restore; remove, replace, cap and bad items; annotations arriving during a 60,000-line snapshot restore land on the right rows.
+- checks run:
+  - G-ts commands → pass (262 unit, 0 fail)
+  - cargo build + npm run test:conformance → 62 pass, 0 fail, 6 skipped (existing skips)
+  - GTY_TERMSEQ=1 npm run test:conformance → 63 pass
+  - docker sidecar-check → 0; docker test-webview → 0 (31 webview tests in each of 3 browsers); local Chrome webview run → 31 pass
+- decisions (D-9-1 … D-9-10; recorded in the decision log):
+  - D-9-1 shared tracked-ref wrapper (vt/tracked.ts, vt/annotations.ts), only track/point/has_value/free wrapped; SetMark left on the prompt-mark fallback (D-4-2).
+  - D-9-2 host and mirror keep their own refs; `annotations {add?, remove?}` posted in stream order after the forwarded bytes and CAN.
+  - D-9-3 wire position `fromBottom`; mirror anchors on its bottom row; batches held during snapshot history restore.
+  - D-9-4 survival, by experiment: scroll and reflow follow text; trim, RIS, CSI 3 J empty refs (pruned lazily); ED 2/EL leave them; none on the alt screen (refs unreliable there), and a webview made during a full-screen program misses existing annotations; lost on reload/claim; re-sent to a recreated webview.
+  - D-9-5 caps: 256 per tab (FIFO, `remove` sent), text ≤ 1024 UTF-16 units sanitised, run ≤ 4096 cells, ≤ 256 items per message and pending; mirror re-validates; tooltip uses textContent.
+  - D-9-6 argument forms `message`, `length|message`, `message|length|x|y` written from memory of iTerm2 docs (not verifiable offline); disambiguation rules; fallback: change `parseAnnotation` only.
+  - D-9-7 form 1 runs from the cursor to end of line, trimmed to the last non-blank cell; explicit length 0 → 1.
+  - D-9-8 rendering: dotted underline per cell with aligned phase; DOM tooltip `div.gty-tooltip` with theme variables; hidden and visible look the same.
+  - D-9-9 AddAnnotation message via showMessage('info'), no buttons, also when focused, not when notifications off, ≤ 1 per 1000 ms per tab; programSettings does not gate annotations.
+  - D-9-10 test seams: `GtyTerminal.annotationAt`, `__gty` hook, `writePoint` export.
+- facts found: §5.6 "tracked position" holds (D-1-21), measured: refs follow history and reflow; empty on RIS, CSI 3 J (history), scrollback trim; ED 2/EL leave them; free after dispose is safe; unreliable on the alt screen. iTerm2's exact AddAnnotation argument order not verified. `point(ACTIVE)` is empty once in history, so SCREEN coordinates are used. 60,000-line restores are sliced, so `restore` is still active right after attach.
+- deferred to a person: termseq osc1337_annotation / _hidden in VS Code, code-server, native window, browser mode (underline, tooltip, info message only for the visible one; tooltip placement and colours in light/dark and the native theme); real iTerm2 argument order and form-1 extent; a hidden VS Code tab with retainContextWhenHidden false getting annotations back; macOS and Windows.

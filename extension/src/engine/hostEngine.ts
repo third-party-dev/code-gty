@@ -20,6 +20,8 @@ import { restoreSnapshot } from '../../vt/snapshot';
 import type { DecodedImage, DecodeRequest } from '../core/sidecarClient';
 import { KittyNotification, KittyNotifications, KittyOutcome } from './kittyNotify';
 import { classifyDcs, classifyImageOsc, itermPlacement, kittyCommands, parseItermArgs } from './imageBridge';
+import { capabilitiesReply, cellSizeReply, classifyIterm, Classified, ItermCommand, ItermControlKey, Terminator, terminatorBytes, validVariableName, variableName, variableReply } from './iterm';
+import { classifyOsc50, fontReply, Osc50Command } from './osc50';
 import { format, selectOutput } from '../../vt/selection';
 import {
   ClipboardReadReply,
@@ -36,6 +38,8 @@ import {
 import { decodeBase64 } from '../shared/base64';
 
 const OSC_START = 1 << 5;
+/** The most text CopyToClipboard collects. */
+const MAX_COPY_BYTES = 1024 * 1024;
 const DCS_START = 1 << 3;
 const CAN = 0x18;
 const SUB = 0x1a;
@@ -47,13 +51,28 @@ const ESC = 0x1b;
 const BEL = 0x07;
 const BACKSLASH = 0x5c;
 
+/** Longest a Gty.Ctl request may hold the stream (a file read is capped at 10 s in the native app). */
+export const MAX_CONTROL_WAIT_MS = 15_000;
+
 /** Longest OSC we hold back while waiting for its terminator. */
 const MAX_HELD_OSC = 1024 * 1024;
 
 export interface CellMetrics {
+  /** Device pixels. */
   cellWidth: number;
   cellHeight: number;
+  /** The page's devicePixelRatio (1 when unknown): ReportCellSize reports CSS pixels and this scale. */
+  dpr?: number;
 }
+
+/**
+ * An OSC 1337 or OSC 50 command for the session (PLAN-osc1337-osc50-control
+ * §10.3). The engine has consumed the sequence: neither engine sees it, and
+ * it is not reported as unknown.
+ */
+export type ControlCommand =
+  | { kind: 'osc1337'; key: ItermControlKey; value: string | undefined; terminator: Terminator }
+  | { kind: 'osc50'; command: Exclude<Osc50Command, { kind: 'query' }>; terminator: Terminator };
 
 /** What the engine reports to its session. */
 export interface EngineHost {
@@ -93,7 +112,35 @@ export interface EngineHost {
   decodeImage?(req: DecodeRequest): Promise<DecodedImage | undefined>;
   /** Bytes from the PTY the engine consumed without forwarding (image data): acknowledge them. */
   dropped?(bytes: number): void;
+  /**
+   * OSC 1337 / OSC 50 commands other than the queries the engine answers
+   * itself. Synchronous or not: the stream does not wait for it.
+   */
+  control?(cmd: ControlCommand): void | Promise<void>;
+  /** OSC 1337 ReportVariable: the value of a variable (named without `session.`); undefined is empty. */
+  variable?(name: string): string | undefined;
+  /** For OSC 1337 Capabilities: whether notifications and progress are shown (off when absent). */
+  features?(): { notifications: boolean; progress: boolean };
+  /** OSC 50 `?`: the tab's effective font. Without it the query gets no reply. */
+  font?(): { family: string; size: number };
+  /**
+   * Whether iTerm2 file downloads (`File=` with `inline=0`) are on. When they
+   * are, those sequences are collected (even with images off) and handed to
+   * `download`; otherwise they are dropped as before.
+   */
+  downloads?(): boolean;
+  /**
+   * A file a program sent with `File=…;inline=0` (or the multipart form):
+   * the name it gave (undefined if none) and its decoded bytes, at most
+   * MAX_FILE_BYTES. Not awaited: the stream goes on.
+   */
+  download?(file: { name: string | undefined; data: Uint8Array }): void;
+  /** A line for the log (a collected copy that was too big, say). */
+  log?(message: string): void;
 }
+
+/** The most a downloaded or displayed file may be, decoded (the image path's cap, PLAN §5.5). */
+export const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 export interface EngineOptions {
   cols: number;
@@ -122,7 +169,7 @@ export class HostEngine {
   readonly term: Terminal;
   private pending: Uint8Array[] = [];
   private pendingBytes = 0;
-  private state: 'idle' | 'processing' | 'awaitingClipboard' | 'awaitingImage' = 'idle';
+  private state: 'idle' | 'processing' | 'awaitingClipboard' | 'awaitingImage' | 'awaitingControl' = 'idle';
   /** The next pending bytes are a DCS body that has not been classified yet. */
   private atDcs = false;
   /** An image sequence being collected (its introducer was cancelled with CAN). */
@@ -133,8 +180,10 @@ export class HostEngine {
   private imagesOn = true;
   /** The next pending bytes are an OSC body that has not been classified yet. */
   private atOsc = false;
+  /** CopyToClipboard…EndCopy (iTerm2 1337): the output bytes since CopyToClipboard. Undefined when not collecting. */
+  private copy: { chunks: Uint8Array[]; size: number } | undefined;
   private prefetched: string | undefined | null = null;
-  private metrics: CellMetrics = { cellWidth: 9, cellHeight: 18 };
+  private metrics: CellMetrics = { cellWidth: 9, cellHeight: 18, dpr: 1 };
   private clipboardPolicy: EngineOptions['clipboard'];
   private disposed = false;
   private compressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -305,13 +354,30 @@ export class HostEngine {
           // terminal sees the rest of it; an iTerm2 image or a Kitty text
           // sizing command (OSC 66) is collected.
           const data = this.joined();
-          const image = this.imageBridgeOn ? classifyImageOsc(data) : 'other';
+          const image = this.imageBridgeOn || this.downloadsOn ? classifyImageOsc(data) : 'other';
           const sizing = classifyTextSizing(data);
           const decision = image === 'image' || sizing === 'textSizing' ? 'collect' : classifyOsc(data);
           const conEmu = classifyConEmu(data);
           const kitty = classifyKittyNotification(data);
-          if ((decision === 'incomplete' || image === 'incomplete' || sizing === 'incomplete' || conEmu === 'incomplete' || kitty === 'incomplete') && this.pendingBytes < MAX_HELD_OSC) return; // wait for more output
+          // OSC 1337 (not images) and OSC 50: libghostty-vt would drop the
+          // first and report the second as unknown, so they are read here.
+          const iterm = image === 'image' ? 'other' : classifyIterm(data);
+          const osc50 = classifyOsc50(data);
+          const waiting = [decision, image, sizing, conEmu, kitty, iterm, osc50].includes('incomplete');
+          if (waiting && this.pendingBytes < MAX_HELD_OSC) return; // wait for more output
           this.atOsc = false;
+          if (typeof iterm === 'object') {
+            this.consumeOsc(iterm.length);
+            this.onIterm(iterm);
+            // A Gty.Ctl request that waits (a file read) holds the stream, so its reply comes before the DA1 that follows.
+            if (this.state !== 'processing') return;
+            continue;
+          }
+          if (typeof osc50 === 'object') {
+            this.consumeOsc(osc50.length);
+            this.onOsc50(osc50);
+            continue;
+          }
           if (typeof conEmu === 'object') this.onConEmu(conEmu);
           if (typeof kitty === 'object') this.notifications.handle(kitty.body, kitty.terminator);
           if (decision === 'collect') {
@@ -338,7 +404,10 @@ export class HostEngine {
         }
         const data = this.joined();
         const stop = this.term.writeUntil(data, OSC_START | DCS_START);
-        this.host.forward(this.take(stop ? stop.consumed : data.length), true);
+        const n = stop ? stop.consumed : data.length;
+        // The two bytes of the OSC or DCS introducer are not text.
+        if (this.copy) this.collectCopy(data.subarray(0, stop ? Math.max(0, n - 2) : n));
+        this.host.forward(this.take(n), true);
         if (stop) {
           if (stop.kind === 'osc') this.atOsc = true;
           else if (stop.kind === 'dcs') this.atDcs = true;
@@ -351,6 +420,162 @@ export class HostEngine {
       this.scheduleCompression();
     }
     this.flushInjected();
+  }
+
+  // ---- OSC 1337 and OSC 50 (PLAN-osc1337-osc50-control §5.1, §5.7) -----------
+
+  /**
+   * Consumes a complete OSC whose introducer both engines have just seen:
+   * CAN cancels it in both (as for images), and its bytes are acknowledged
+   * without being forwarded.
+   */
+  private consumeOsc(length: number): void {
+    const cancel = Uint8Array.of(CAN);
+    this.term.write(cancel);
+    this.host.forward(cancel, false);
+    this.take(length);
+    this.host.dropped?.(length);
+  }
+
+  /** Writes a reply to the PTY now, so it comes before any later reply, ending as the request did. */
+  private reply(body: string, terminator: Terminator): void {
+    this.host.writePty(new TextEncoder().encode(`\x1b]${body}${terminatorBytes(terminator)}`));
+  }
+
+  private onIterm(c: Classified<ItermCommand>): void {
+    const cmd = c.command;
+    switch (cmd.kind) {
+      case 'reportCellSize':
+        this.reply(cellSizeReply({ cellWidth: this.metrics.cellWidth, cellHeight: this.metrics.cellHeight, dpr: this.metrics.dpr ?? 1 }), c.terminator);
+        break;
+      case 'capabilities': {
+        const f = this.host.features?.();
+        this.reply(
+          capabilitiesReply({ clipboard: this.clipboardPolicy !== 'off', images: this.imageBridgeOn, notifications: f?.notifications ?? false, progress: f?.progress ?? false }),
+          c.terminator,
+        );
+        break;
+      }
+      case 'reportVariable':
+        this.reply(variableReply(this.variable(cmd.name)), c.terminator);
+        break;
+      case 'ignored':
+        // UnicodeVersion: one width table. ShellIntegrationVersion: nothing to do.
+        break;
+      case 'control':
+        // CopyToClipboard…EndCopy is collected here, where the output passes (D10).
+        if (cmd.key === 'CopyToClipboard') this.startCopy(cmd.value);
+        else if (cmd.key === 'EndCopy') this.endCopy();
+        else {
+          const wait = this.control({ kind: 'osc1337', key: cmd.key, value: cmd.value, terminator: c.terminator });
+          if (wait && cmd.key === 'Gty.Ctl') this.awaitControl(wait);
+        }
+        break;
+    }
+  }
+
+  // ---- CopyToClipboard ... EndCopy (§5.4) ---------------------------------------
+
+  /** `CopyToClipboard=` with no name starts collecting; a name (`rule`, `find`, …) is not ours: ignored. */
+  private startCopy(name: string | undefined): void {
+    this.copy = undefined;
+    if (name) return;
+    this.copy = { chunks: [], size: 0 };
+  }
+
+  private collectCopy(bytes: Uint8Array): void {
+    const c = this.copy;
+    if (!c || !bytes.length) return;
+    c.size += bytes.length;
+    if (c.size > MAX_COPY_BYTES) {
+      // The text is still shown; only the copy is given up, so a missing EndCopy costs nothing.
+      this.copy = undefined;
+      this.host.log?.(`CopyToClipboard: more than ${MAX_COPY_BYTES} bytes before EndCopy; nothing copied`);
+      return;
+    }
+    c.chunks.push(bytes.slice());
+  }
+
+  /** Writes the collected text under the OSC 52 policy. */
+  private endCopy(): void {
+    const c = this.copy;
+    this.copy = undefined;
+    if (!c || this.clipboardPolicy === 'off') return;
+    const all = new Uint8Array(c.size);
+    let off = 0;
+    for (const ch of c.chunks) {
+      all.set(ch, off);
+      off += ch.length;
+    }
+    const text = printedText(utf8.decode(all));
+    if (text) this.host.clipboardWrite?.(text);
+  }
+
+  private variable(raw: string): string {
+    if (!validVariableName(raw)) return '';
+    const name = variableName(raw);
+    if (name === 'columns') return String(this.term.cols);
+    if (name === 'rows') return String(this.term.rows);
+    try {
+      return this.host.variable?.(name) ?? '';
+    } catch (e) {
+      this.host.error?.(e);
+      return '';
+    }
+  }
+
+  private onOsc50(c: Classified<Osc50Command>): void {
+    const cmd = c.command;
+    if (cmd.kind === 'query') {
+      const font = this.host.font?.();
+      if (font) this.reply(fontReply(font), c.terminator);
+      return;
+    }
+    this.control({ kind: 'osc50', command: cmd, terminator: c.terminator });
+  }
+
+  /** Hands a command to the session. Returns what it is still doing, if it is a Promise (errors are reported, never thrown). */
+  private control(cmd: ControlCommand): Promise<void> | undefined {
+    try {
+      const r = this.host.control?.(cmd);
+      if (r) return r.catch((e) => this.host.error?.(e));
+    } catch (e) {
+      this.host.error?.(e);
+    }
+    return undefined;
+  }
+
+  /**
+   * Holds the stream until the session has answered a `Gty.Ctl` request that
+   * waits, so the reply is written before anything that follows it (DA1, which
+   * the CLI uses to tell a terminal that does not answer). Bounded by
+   * MAX_CONTROL_WAIT_MS, so a request that never finishes cannot freeze the tab.
+   */
+  private awaitControl(wait: Promise<void>): void {
+    this.state = 'awaitingControl';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (this.disposed) return;
+      this.state = 'idle';
+      this.process();
+    };
+    const timer = setTimeout(() => {
+      this.host.log?.(`Gty.Ctl: no answer after ${MAX_CONTROL_WAIT_MS} ms; carrying on`);
+      finish();
+    }, MAX_CONTROL_WAIT_MS);
+    wait.then(finish, finish);
+  }
+
+  /** Writes a reply to an OSC 1337 request (`1337;<key>=…`), ending as the request did. For the session's own answers. */
+  replyOsc(body: string, terminator: Terminator): void {
+    this.reply(body, terminator);
+  }
+
+  private get downloadsOn(): boolean {
+    return !!this.host.download && !!this.host.downloads?.();
   }
 
   private get imageBridgeOn(): boolean {
@@ -480,8 +705,24 @@ export class HostEngine {
 
   private itermImage(argText: string, base64: string): void {
     const args = parseItermArgs(argText);
-    // inline=0 asks to download the file; a terminal tab has nowhere to put it.
-    if (!args.inline) return;
+    // inline=0 asks to download the file (PLAN §5.5): the session asks the user.
+    if (!args.inline) {
+      if (!this.downloadsOn) return;
+      // Base64 of more than the cap is refused before it is decoded.
+      if (base64.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4) {
+        this.host.log?.(`file download over ${MAX_FILE_BYTES >> 20} MB refused`);
+        return;
+      }
+      const data = decodeBase64(base64);
+      if (!data.length) return;
+      if (data.length > MAX_FILE_BYTES) {
+        this.host.log?.(`file download over ${MAX_FILE_BYTES >> 20} MB refused`);
+        return;
+      }
+      this.host.download?.({ name: args.name, data });
+      return;
+    }
+    if (!this.imageBridgeOn) return;
     const data = decodeBase64(base64);
     if (!data.length) return;
     this.decode({ kind: 'file', data }, args);
@@ -546,6 +787,20 @@ export class HostEngine {
     if (this.disposed) return;
     this.injected.push(typeof data === 'string' ? new TextEncoder().encode(data) : data);
     this.flushInjected();
+  }
+
+  /**
+   * Writes bytes of our own at this very point of the stream: for the
+   * translations of OSC 1337 and OSC 50 (D5), called from `EngineHost.control`,
+   * where the original sequence has just been consumed, so the engines are at
+   * ground and later output still follows. Elsewhere it queues like `inject`.
+   */
+  injectNow(data: Uint8Array | string): void {
+    if (this.disposed) return;
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+    if (this.injected.length || !this.term.atGround) return this.inject(bytes);
+    this.term.write(bytes);
+    this.host.forward(bytes, false);
   }
 
   private flushInjected(): void {
@@ -691,6 +946,20 @@ export class HostEngine {
     clearTimeout(this.compressTimer);
     this.term.dispose();
   }
+}
+
+/**
+ * The text a program printed, from the raw bytes between CopyToClipboard and
+ * EndCopy: escape sequences and control characters are dropped, line ends
+ * become `\n`.
+ */
+export function printedText(raw: string): string {
+  return raw
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b[ -/]*[0-~]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
 }
 
 /** Index just past the OSC terminator in `data` (which starts after `ESC ]`), or 0. */

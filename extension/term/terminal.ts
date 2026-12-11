@@ -7,13 +7,16 @@
 // bytes in and gets encoded input, resize requests and actions back through
 // `TermHooks`.
 
+import { AnnotationSet, MAX_ANNOTATIONS, placeFromBottom, Segment, segmentsInView, trimToInk } from '../vt/annotations';
 import { Rgb, Vt } from '../vt/core';
 import { encodeFocus, KEY_CODES, KeyEncoder, KeyInput, MouseEncoder } from '../vt/input';
 import { KittyImages } from '../vt/kitty';
-import { CellFlag, RenderState, Row, rowText } from '../vt/render';
+import { CellFlag, RenderState, Row, rowText, Wide } from '../vt/render';
 import { format, gridRef, hyperlinkAt, selectAll, SelectionGesture, getSelection, setSelection, selectWord } from '../vt/selection';
 import { SnapshotRestore } from '../vt/snapshot';
 import { GHOSTTY_MODE_DEFAULTS, Modes, Terminal } from '../vt/terminal';
+import { TrackedRef, trackedRefsSupported } from '../vt/tracked';
+import type { AnnotationItem } from '../src/shared/messages';
 import { findFileLinks, FoundLink } from './fileLinks';
 import { FindController } from './find';
 import { loadLayoutMap, modsOf, toKeyInput } from './keyboard';
@@ -35,8 +38,8 @@ export interface TermOptions extends RenderOptions {
 export interface TermHooks {
   /** Encoded input for the program. `binary` means one byte per char code. */
   input(data: string, binary: boolean): void;
-  /** The grid size the webview can show; the host confirms with `applyResize`. */
-  requestResize(cols: number, rows: number, cellWidth: number, cellHeight: number): void;
+  /** The grid size the webview can show (cells in device pixels, and the pixel ratio); the host confirms with `applyResize`. */
+  requestResize(cols: number, rows: number, cellWidth: number, cellHeight: number, dpr: number): void;
   bell(): void;
   selectionChanged(text: string): void;
   /** Ctrl/Cmd-click on a link. */
@@ -104,6 +107,21 @@ export class GtyTerminal {
   private disposed = false;
   private wheelRemainder = 0;
   private selectionText = '';
+  /** OSC 1337 annotations: this mirror's own tracked references (§5.6). */
+  private readonly annotations = new AnnotationSet();
+  /**
+   * Annotations that came while the snapshot's history was still being
+   * restored. Their rows are measured from `anchor`, a reference to the
+   * bottom row of the screen when they came, which follows the text as it
+   * scrolls, so the position is right whenever the history is complete.
+   */
+  private pendingAnnotations: { anchor: TrackedRef; items: AnnotationItem[] }[] = [];
+  /** Annotation runs in view, as drawn last: the hover tooltip looks here. */
+  private annotationMarks: Segment[] = [];
+  private readonly tooltip: HTMLDivElement;
+  /** The cell the pointer is over, for the tooltip. */
+  private tipCell: { col: number; row: number } | undefined;
+  private tipKey = '';
 
   constructor(
     readonly vt: Vt,
@@ -132,7 +150,11 @@ export class GtyTerminal {
     this.thumb = document.createElement('div');
     this.thumb.className = 'gty-thumb';
     this.scrollbar.append(this.thumb);
-    container.append(this.canvas, this.textarea, this.scrollbar);
+    this.tooltip = document.createElement('div');
+    this.tooltip.className = 'gty-tooltip';
+    this.tooltip.setAttribute('role', 'tooltip');
+    this.tooltip.hidden = true;
+    container.append(this.canvas, this.textarea, this.scrollbar, this.tooltip);
     this.palette = this.makePalette(theme);
     this.renderer = new Renderer(this.canvas, opts, this.palette);
     this.keys = new KeyEncoder(vt);
@@ -213,6 +235,7 @@ export class GtyTerminal {
         if (r.step(8)) {
           r.dispose();
           this.restore = undefined;
+          this.placePendingAnnotations();
           this.schedule(false);
           return;
         }
@@ -220,6 +243,7 @@ export class GtyTerminal {
         this.hooks.log('warn', `snapshot history: ${String(e)}`);
         r.dispose();
         this.restore = undefined;
+        this.placePendingAnnotations();
         return;
       }
       setTimeout(step, 0);
@@ -228,6 +252,12 @@ export class GtyTerminal {
   }
 
   private detach(): void {
+    // Tracked references belong to the terminal being dropped.
+    this.annotations.clear();
+    for (const p of this.pendingAnnotations) p.anchor.dispose();
+    this.pendingAnnotations = [];
+    this.annotationMarks = [];
+    this.hideTooltip();
     this.restore?.dispose();
     this.restore = undefined;
     this.gesture?.dispose();
@@ -361,7 +391,7 @@ export class GtyTerminal {
     const cols = Math.max(2, Math.floor(w / m.cssCellWidth));
     const rows = Math.max(1, Math.floor(h / m.cssCellHeight));
     if (!w || !h) return;
-    this.hooks.requestResize(cols, rows, m.cellW, m.cellH);
+    this.hooks.requestResize(cols, rows, m.cellW, m.cellH, m.dpr);
     this.schedule(true);
   }
 
@@ -399,6 +429,7 @@ export class GtyTerminal {
       for (const r of fresh) this.lastRows[r.y] = r;
       this.lastRows.length = this.rows;
       const cursor = rs.cursor();
+      this.annotationMarks = this.computeAnnotationMarks();
       const state: FrameState = {
         focused: this.focused,
         cursorOn: this.cursorOn,
@@ -407,8 +438,10 @@ export class GtyTerminal {
         highlights: this.find.highlights(),
         hover: this.hover ? { y: this.hover.y, start: this.hover.start, end: this.hover.end } : undefined,
         images: this.images(),
+        annotations: this.annotationMarks,
       };
       this.renderer.draw(fresh, full, rs.cols, rs.rows, cursor, state);
+      this.updateTooltip();
       if (!this.held) rs.clean();
       this.placeTextarea(cursor.x, cursor.y);
       this.updateScrollbar();
@@ -566,6 +599,105 @@ export class GtyTerminal {
     return !!this.term?.getMode(Modes.BRACKETED_PASTE);
   }
 
+  // ---- annotations (OSC 1337 AddAnnotation, §5.6) --------------------------------
+
+  /**
+   * Adds and removes annotations as the host says. The host sends this in
+   * stream order, so `fromBottom` means the same row here as there. Items are
+   * checked again: nothing here trusts a count or a length.
+   */
+  annotate(msg: { add?: AnnotationItem[]; remove?: number[] }): void {
+    const t = this.term;
+    if (!t || !trackedRefsSupported(this.vt)) return;
+    if (msg.remove?.length) {
+      this.annotations.remove(msg.remove);
+      for (const p of this.pendingAnnotations) p.items = p.items.filter((i) => !msg.remove!.includes(i.id));
+    }
+    const items = (msg.add ?? []).slice(0, MAX_ANNOTATIONS).filter((i) => Number.isInteger(i.id) && Number.isInteger(i.fromBottom) && i.fromBottom >= 0 && Number.isInteger(i.col) && i.col >= 0 && typeof i.text === 'string');
+    if (items.length) {
+      const anchor = TrackedRef.track(t, 'active', { x: 0, y: t.rows - 1 });
+      if (anchor) {
+        if (this.restore) {
+          this.pendingAnnotations.push({ anchor, items });
+          // Bounded: the oldest batches go first.
+          let held = this.pendingAnnotations.reduce((n, p) => n + p.items.length, 0);
+          while (held > MAX_ANNOTATIONS && this.pendingAnnotations.length > 1) {
+            const old = this.pendingAnnotations.shift()!;
+            old.anchor.dispose();
+            held -= old.items.length;
+          }
+        } else {
+          this.placeAnnotations(anchor, items);
+        }
+      }
+    }
+    this.schedule(true);
+  }
+
+  /** Makes the references for a batch, once the rows it names exist, and frees the anchor. */
+  private placeAnnotations(anchor: TrackedRef, items: AnnotationItem[]): void {
+    if (this.term) placeFromBottom(this.term, anchor, items, this.annotations, this.cols);
+    else anchor.dispose();
+  }
+
+  private placePendingAnnotations(): void {
+    const batches = this.pendingAnnotations;
+    this.pendingAnnotations = [];
+    for (const b of batches) this.placeAnnotations(b.anchor, b.items);
+    if (batches.length) this.schedule(true);
+  }
+
+  /**
+   * The annotated runs in view, cut back to the cells that have something in
+   * them. None while the alternate screen shows: tracked references mean
+   * nothing there.
+   */
+  private computeAnnotationMarks(): Segment[] {
+    const t = this.term;
+    if (!t || !this.annotations.size || t.altScreen) return [];
+    this.annotations.prune();
+    const sb = t.scrollbar;
+    const segs = segmentsInView(this.annotations.placed(), this.cols, this.rows, sb.offset);
+    return trimToInk(segs, (y, x) => {
+      const c = this.lastRows[y]?.cells[x];
+      if (!c || !c.text || c.text === ' ' || c.wide === Wide.SpacerTail || c.wide === Wide.SpacerHead) return 0;
+      return c.wide === Wide.Wide ? 2 : 1;
+    });
+  }
+
+  /** The note under the pointer, if any (the newest annotation wins where runs overlap). */
+  private updateTooltip(): void {
+    const cell = this.tipCell;
+    const seg = cell && [...this.annotationMarks].reverse().find((s) => s.y === cell.row && cell.col >= s.start && cell.col <= s.end);
+    if (!seg) {
+      this.hideTooltip();
+      return;
+    }
+    const key = `${seg.id}:${seg.y}:${seg.start}`;
+    if (key === this.tipKey && !this.tooltip.hidden) return;
+    this.tipKey = key;
+    const tip = this.tooltip;
+    tip.textContent = seg.text;
+    tip.hidden = false;
+    const m = this.renderer.cellMetrics;
+    const pad = this.opts.padding;
+    tip.style.left = `${Math.max(0, pad + seg.start * m.cssCellWidth)}px`;
+    // Below the row; above it when the row is near the bottom.
+    const below = pad + (seg.y + 1) * m.cssCellHeight;
+    const room = this.root.clientHeight - below;
+    tip.style.top = `${room >= tip.offsetHeight + 4 ? below + 2 : Math.max(0, pad + seg.y * m.cssCellHeight - tip.offsetHeight - 2)}px`;
+  }
+
+  private hideTooltip(): void {
+    this.tipKey = '';
+    if (!this.tooltip.hidden) this.tooltip.hidden = true;
+  }
+
+  /** The text of the annotation under a viewport cell, for tests and for the accessibility region. */
+  annotationAt(col: number, row: number): string | undefined {
+    return [...this.annotationMarks].reverse().find((s) => s.y === row && col >= s.start && col <= s.end)?.text;
+  }
+
   // ---- scrolling ----------------------------------------------------------------
 
   scrollLines(n: number): void {
@@ -703,6 +835,8 @@ export class GtyTerminal {
     window.addEventListener('mouseup', (e) => this.onMouseUp(e), { signal });
     c.addEventListener('wheel', (e) => this.onWheel(e), { signal, passive: false });
     c.addEventListener('mouseleave', () => {
+      this.tipCell = undefined;
+      this.hideTooltip();
       if (this.hover) {
         this.hover = undefined;
         this.schedule(false);
@@ -791,6 +925,7 @@ export class GtyTerminal {
     const p = this.pointer(e);
     this.lastPointer = { x: p.px, y: p.py };
     if (this.reportsMouse(e) && (this.buttons || e.target === this.canvas)) {
+      this.tipCell = undefined;
       this.mouse.sync(t);
       this.mouse.setAnyButtonPressed(this.buttons !== 0);
       const btn = this.buttons & 1 ? 1 : this.buttons & 4 ? 3 : this.buttons & 2 ? 2 : 0;
@@ -890,6 +1025,10 @@ export class GtyTerminal {
   private updateHover(col: number, row: number): void {
     const t = this.term;
     if (!t) return;
+    if (this.tipCell?.col !== col || this.tipCell.row !== row) {
+      this.tipCell = { col, row };
+      this.updateTooltip();
+    }
     const next = this.linkAt(col, row);
     const same = next?.y === this.hover?.y && next?.start === this.hover?.start && next?.text === this.hover?.text;
     if (same) return;

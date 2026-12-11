@@ -1,0 +1,53 @@
+## Report (step 4, attempt 1, step agent sonnet / medium)
+- status: DONE
+- files:
+  - created: extension/test/unit/session1337.test.ts, extension/test/unit/nativeAttention.test.ts, extension/test/conformance/info.test.ts
+  - changed:
+    - extension/src/engine/iterm.ts: parsers for RemoteHost, SetUserVar, Notification, RequestAttention; `isLocalHost`; caps.
+    - extension/src/engine/hostEngine.ts: CopyToClipboard…EndCopy, `log` host hook, `printedText`.
+    - extension/src/core/session.ts, extension/src/core/platform.ts, extension/src/core/sidecarClient.ts (meta type), extension/src/manager.ts, extension/src/api.ts.
+    - extension/src/session.ts: VS Code `hostname`.
+    - extension/native/platform.ts, extension/native/ipc.ts, extension/native/boot.ts.
+    - app/src/main.rs.
+    - sidecar/src/native/boot.rs: `hostname` in the boot JSON, plus a unit test.
+    - extension/test/conformance/realSession.ts: the fake platform records clipboard, messages, attention, links, user vars and logs; adds `windowFocused`/`hostname` options and `view`.
+    - app/assets/app.js(.map): regenerated (D-1-23).
+- tests added or changed: no existing test changed, skipped or loosened; termseq-expected.json unchanged.
+  - Unit session1337.test.ts (31):
+    - parsers: RemoteHost, isLocalHost, SetUserVar, Notification, RequestAttention, the classifier, `printedText`;
+    - CurrentDir (verified): cwd, persisted state, `path`, same as OSC 7;
+    - RemoteHost: stored, `hostname`/`username`, file-link gating;
+    - SetUserVar: stored, `user.x`, event, 64 × 4 KiB caps;
+    - RemoteHost and user vars survive a checkpoint and claim;
+    - SetMark: navigation, mid-line, column 0, last column, alt screen;
+    - Copy (verified): write, readWrite, off;
+    - CopyToClipboard: shown and copied, chunks, UTF-8 split, off, named, empty, no start, 1 MiB cap;
+    - Notification;
+    - RequestAttention: yes, once, fireworks, no, focus clears, in front, notifications off.
+  - Unit nativeAttention.test.ts (1): browser-mode title blink, and `hostname`.
+  - Conformance info.test.ts (10, real sidecar): osc1337_setmark, _currentdir, _remotehost, _shellintegration, _uservar, _notify, _attention/_attention_once/_fireworks (one test), _copy, _copyto.
+  - Rust: `hostname_is_one_clean_line` in sidecar/src/native/boot.rs.
+- checks run:
+  - G-ts commands → 0 (webview.js 222,542 bytes; unit 164 pass)
+  - `cargo build` → ok
+  - `GTY_TERMSEQ=1 npm run test:conformance` → 44 pass, 5 skipped
+  - `cargo clippy --features native --all-targets` (sidecar) → clean
+  - `cargo test --features native boot` → 4 pass
+  - `cargo check` in app/ → not possible here: dbus/WebKitGTK headers missing. The app change (`FromPage::Attention`, `UserAttentionType`, `request_user_attention`) was checked only against tao 0.37.2's signature.
+- decisions: D-4-1 … D-4-13 in docs/plans/osc-control-decisions.md.
+- facts found:
+  - VS Code gives extensions no window-attention API: the §14.6 fallback applies (tab marker, plus the §5.4 info message).
+  - libghostty-vt: `133;A` above column 0 does a fresh-line; a later `133;C` clears the row mark.
+  - termseq sends Notification values as base64.
+  - tao 0.37.2: `request_user_attention` has no effect while focused. On macOS `None` has no effect; on Linux the levels behave the same.
+- deferred to a person:
+  - Run `python3 termseq.py -m exec osc1337_setmark osc1337_currentdir osc1337_remotehost osc1337_shellintegration osc1337_uservar osc1337_notify osc1337_attention osc1337_attention_once osc1337_fireworks osc1337_copy osc1337_copyto` in VS Code, code-server, the native window and browser mode, and judge:
+    - the mark jump, with the screen unchanged;
+    - the new tab's directory after CurrentDir;
+    - the notification;
+    - the taskbar/Dock flash (Linux, Windows, macOS; `once` vs `yes`);
+    - the "● " tab marker and the info message in VS Code;
+    - the title blink in browser mode;
+    - clipboard contents.
+  - Build, clippy and test app/ in Docker.
+  - Real VS Code: a file link refused under a foreign RemoteHost; `onDidChangeUserVar` seen by another extension.

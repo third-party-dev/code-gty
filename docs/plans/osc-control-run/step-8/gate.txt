@@ -1,0 +1,16 @@
+=== G-ts (2026-12-10T21:14:49+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 12s
+
+=== G-docker-unit (2026-12-10T21:14:49+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 1s
+
+=== G-docker-webview (2026-12-10T21:14:49+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-webview .
+GATE G-docker-webview PASS rc=0 0s
+
+=== cache note: G-docker-unit and G-docker-webview were served from the Docker layer cache the step agent built on identical file contents; G-ts rebuilt app/assets/app.js (D-1-23) and ran 241 unit tests
+=== test-diff check: earlier tests unchanged; realSession.ts showMessage/saved additive (D-8-13). No new unconditional skip. PASS
+=== dependency check: no change since step 7 (lock diffs identical). PASS
+=== protected files: gty-linux-x64 mtime 2026-11-27, dist/ and termseq.py untouched by this step. PASS

@@ -116,6 +116,10 @@ pub fn run(dir: PathBuf, vt: Option<PathBuf>) -> i32 {
         log!("cannot use {}: {e}", dir.display());
         return 1;
     }
+    // The local secret that signs `gty … --persist` from this machine (PLAN-osc1337-osc50-control §9.1).
+    if let Err(e) = crate::native::settings::ensure_key(&dir) {
+        log!("no local secret for signed saves in {}: {e}", dir.display());
+    }
     let module = vt.and_then(|p| match fs::read(&p).map_err(|e| e.to_string()).and_then(|b| VtModule::load(&b)) {
         Ok(m) => {
             log!("libghostty-vt {} loaded from {}", m.version, p.display());

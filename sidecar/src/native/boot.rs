@@ -40,6 +40,10 @@ pub struct Prepared {
 pub fn prepare(version: &str, assets: &Assets) -> io::Result<Prepared> {
     let dir = client::default_dir();
     client::private_dir(&dir)?;
+    // The local secret for signed saves (§9.1), if the daemon or VS Code has not made it yet.
+    if let Err(e) = super::settings::ensure_key(&dir) {
+        eprintln!("[gty] no local secret for gty --persist in {}: {e}", dir.display());
+    }
     let unpacked = unpacked_dir(version);
     let vt = unpacked.join("ghostty-vt.wasm");
     let wasm = (assets.get)("/ghostty-vt.wasm").ok_or_else(|| io::Error::other("the page has no ghostty-vt.wasm"))?;
@@ -85,6 +89,130 @@ pub fn read_settings(path: &Path) -> Value {
     }
 }
 
+/// The most a settings profile file may hold (PLAN-osc1337-osc50-control §6.2).
+pub const MAX_TEXT_FILE: u64 = 1024 * 1024;
+
+/// A settings profile file for the page's `readText` (§6.2, §9): an absolute
+/// path to a regular file of at most 1 MiB, as UTF-8 text. The error says why
+/// not. Only the page gets the text, and it applies only the keys a tab may
+/// change.
+pub fn read_text(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let p = Path::new(path);
+    // `Path::is_absolute` is per host OS: a Windows path is not one on Unix.
+    if !p.is_absolute() {
+        return Err("the path is not absolute".into());
+    }
+    let file_err = |e: io::Error| e.to_string();
+    if !std::fs::metadata(p).map_err(file_err)?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // Never block on a FIFO swapped in after the check.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let file = opts.open(p).map_err(file_err)?;
+    let meta = file.metadata().map_err(file_err)?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_TEXT_FILE {
+        return Err("larger than 1 MiB".into());
+    }
+    // One byte more than the limit shows a file that grew meanwhile.
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_FILE + 1).read_to_end(&mut bytes).map_err(file_err)?;
+    if bytes.len() as u64 > MAX_TEXT_FILE {
+        return Err("larger than 1 MiB".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "not UTF-8 text".into())
+}
+
+/// The page's reply value for a `readText` request: `{ "text": … }` or `{ "error": … }`.
+pub fn read_text_reply(path: &str) -> Value {
+    match read_text(path) {
+        Ok(text) => json!({ "text": text }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+/// The most a saved download may be, decoded (the image path's cap, PLAN §5.5).
+pub const MAX_DOWNLOAD: usize = 16 * 1024 * 1024;
+
+/// The user's Downloads folder: `$XDG_DOWNLOAD_DIR` (or `~/Downloads`; the
+/// page has no user-dirs.dirs parser), the home directory when there is no such folder.
+pub fn downloads_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let dir = std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from).filter(|d| d.is_absolute()).or_else(|| home.as_ref().map(|h| h.join("Downloads")));
+    match dir {
+        Some(d) if d.is_dir() => d,
+        Some(d) if d.parent().is_some_and(Path::is_dir) && std::fs::create_dir(&d).is_ok() => d,
+        _ => home.unwrap_or_else(std::env::temp_dir),
+    }
+}
+
+/// A file name that is safe to create: no directory part, no controls or
+/// characters Windows refuses, no leading or trailing dots and spaces, at
+/// most 128 characters (the page cleans it too; this is the program's own check).
+pub fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+    let cleaned: String = cleaned.trim_matches(|c| c == '.' || c == ' ').chars().take(128).collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    if cleaned.is_empty() {
+        "download".into()
+    } else if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+/// Saves `data` in `dir` as `name`, or `name (1)`, `name (2)`… when it is
+/// already there (never overwrites: the file is created exclusively). Returns the path.
+pub fn save_unique(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let name = safe_file_name(name);
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name.as_str(), ""),
+    };
+    for n in 0..1000 {
+        let candidate = if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") };
+        let path = dir.join(&candidate);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                return match f.write_all(data).and_then(|()| f.flush()) {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(format!("cannot write {}: {e}", path.display()))
+                    }
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create {}: {e}", path.display())),
+        }
+    }
+    Err("too many files with that name in the Downloads folder".into())
+}
+
+/// The page's reply value for a `saveFile` request: `{ "path": … }` or `{ "error": … }`.
+pub fn save_file_reply(name: &str, base64: &str) -> Value {
+    let data = super::ctl::base64_decode(base64);
+    if data.len() > MAX_DOWNLOAD {
+        return json!({ "error": "larger than 16 MB" });
+    }
+    match save_unique(&downloads_dir(), name, &data) {
+        Ok(p) => json!({ "path": p.to_string_lossy() }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
 fn login_shell() -> String {
     #[cfg(windows)]
     {
@@ -113,6 +241,25 @@ pub enum Mode {
     Browser,
 }
 
+/// This machine's hostname (the page compares OSC 1337 `RemoteHost` with it).
+fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is 256 bytes and gethostname writes at most that many, ending in NUL when it fits.
+        let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0;
+        if ok {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
+            return String::from_utf8_lossy(&buf[..end]).into_owned();
+        }
+        String::new()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
 /// The page's start-up data (native/boot.ts): the bridge's address, and
 /// what the session code needs to start a shell, or the session to claim
 /// instead (`gty --attach`).
@@ -129,6 +276,7 @@ pub fn boot(ws: &str, version: &str, shell_integration: &Path, mode: Mode, attac
         "nodePlatform": node_platform,
         "env": env,
         "home": home,
+        "hostname": hostname(),
         "shell": login_shell(),
         "shellIntegrationDir": shell_integration,
         "settings": read_settings(&settings_path),
@@ -250,5 +398,89 @@ mod tests {
         assert_eq!(viewer(&mut vec![], &json!({})).unwrap(), (Viewer::Auto, None));
         assert_eq!(viewer(&mut vec![], &json!({ "gty.viewer": "browser" })).unwrap().0, Viewer::Browser);
         assert!(viewer(&mut vec![], &json!({ "gty.viewer": "tv" })).is_err());
+    }
+
+    #[test]
+    fn file_names_are_made_safe() {
+        assert_eq!(safe_file_name("report.pdf"), "report.pdf");
+        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("C:\\Users\\x\\a.txt"), "a.txt");
+        assert_eq!(safe_file_name("a:b*c?.txt"), "a_b_c_.txt");
+        assert_eq!(safe_file_name(".bashrc"), "bashrc");
+        assert_eq!(safe_file_name("x\u{7}y\n.txt"), "x_y_.txt");
+        assert_eq!(safe_file_name(""), "download");
+        assert_eq!(safe_file_name(".."), "download");
+        assert_eq!(safe_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(safe_file_name("COM1"), "_COM1");
+        assert_eq!(safe_file_name(&"a".repeat(300)).len(), 128);
+    }
+
+    #[test]
+    fn downloads_get_a_unique_name_and_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("gty-dl-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = save_unique(&dir, "a.txt", b"one").unwrap();
+        let b = save_unique(&dir, "a.txt", b"two").unwrap();
+        let c = save_unique(&dir, "a.txt", b"three").unwrap();
+        let d = save_unique(&dir, "noext", b"x").unwrap();
+        let e = save_unique(&dir, "noext", b"y").unwrap();
+        assert_eq!(a.file_name().unwrap(), "a.txt");
+        assert_eq!(b.file_name().unwrap(), "a (1).txt");
+        assert_eq!(c.file_name().unwrap(), "a (2).txt");
+        assert_eq!(d.file_name().unwrap(), "noext");
+        assert_eq!(e.file_name().unwrap(), "noext (1)");
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+        // A path in the name stays inside the folder.
+        let f = save_unique(&dir, "../escape.txt", b"z").unwrap();
+        assert_eq!(f.parent().unwrap(), dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostname_is_one_clean_line() {
+        let h = hostname();
+        assert!(!h.contains('\0') && !h.contains('\n'));
+        // On unix the kernel always has a name; the page compares RemoteHost with it.
+        #[cfg(unix)]
+        assert!(!h.is_empty());
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gty-readtext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn read_text_reads_a_regular_file() {
+        let f = temp("ok.json");
+        std::fs::write(&f, "// c\n{\"a\": 1,}\n").unwrap();
+        assert_eq!(read_text(f.to_str().unwrap()).unwrap(), "// c\n{\"a\": 1,}\n");
+        assert_eq!(read_text_reply(f.to_str().unwrap())["text"], "// c\n{\"a\": 1,}\n");
+    }
+
+    #[test]
+    fn read_text_caps_the_size_at_1_mib() {
+        let f = temp("big.json");
+        std::fs::write(&f, vec![b' '; MAX_TEXT_FILE as usize]).unwrap();
+        assert_eq!(read_text(f.to_str().unwrap()).unwrap().len() as u64, MAX_TEXT_FILE);
+        std::fs::write(&f, vec![b' '; MAX_TEXT_FILE as usize + 1]).unwrap();
+        assert_eq!(read_text(f.to_str().unwrap()).unwrap_err(), "larger than 1 MiB");
+        assert!(read_text_reply(f.to_str().unwrap())["error"].is_string());
+    }
+
+    #[test]
+    fn read_text_refuses_what_is_not_a_file_or_not_absolute() {
+        assert_eq!(read_text("work.json").unwrap_err(), "the path is not absolute");
+        assert_eq!(read_text("~/work.json").unwrap_err(), "the path is not absolute");
+        assert_eq!(read_text("./work.json").unwrap_err(), "the path is not absolute");
+        let dir = temp("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_text(dir.to_str().unwrap()).unwrap_err(), "not a regular file");
+        assert!(read_text(temp("missing.json").to_str().unwrap()).is_err());
+        let bad = temp("bad.json");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert_eq!(read_text(bad.to_str().unwrap()).unwrap_err(), "not UTF-8 text");
     }
 }

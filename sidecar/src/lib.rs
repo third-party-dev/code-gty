@@ -14,7 +14,8 @@
 //! VS Code.
 
 mod decode;
-#[cfg(feature = "native")]
+/// The native app's side (the `native` feature), and the `gty` control
+/// command (`native::ctl`), which every build has.
 pub mod native;
 mod procinfo;
 mod protocol;
@@ -65,6 +66,8 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 0;
         }
         Some("--selftest") => return selftest(),
+        // `gty font|set|get|unset|profile|token` (PLAN-osc1337-osc50-control §8.4): VS Code's `gty` shim runs this.
+        Some("ctl") => return native::ctl::main(&args[1..]),
         Some("--server") => {
             let args: Vec<String> = args[1..].to_vec();
             let Some(dir) = args.first() else {
@@ -75,7 +78,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             return server::run(dir.into(), vt);
         }
         Some(other) => {
-            eprintln!("usage: gty-sidecar [--version | --server <dir> [--vt <wasm>]]  (unknown argument {other:?})");
+            eprintln!("usage: gty-sidecar [--version | --server <dir> [--vt <wasm>] | ctl <gty command>]  (unknown argument {other:?})");
             return 2;
         }
         None => {}

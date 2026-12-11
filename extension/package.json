@@ -2,7 +2,7 @@
   "name": "code-gty",
   "displayName": "code-gty: Ghostty Terminal",
   "description": "A Ghostty-emulated terminal (libghostty-vt) that opens as an editor tab.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "code-gty",
   "license": "MIT",
   "private": true,
@@ -54,7 +54,9 @@
       { "command": "codeGty.showRecentOutput", "title": "Show Recent Output (Accessible)", "category": "Ghostty" },
       { "command": "codeGty.rename", "title": "Rename Terminal", "category": "Ghostty" },
       { "command": "codeGty.restartSidecar", "title": "Restart PTY Sidecar", "category": "Ghostty" },
-      { "command": "codeGty.manageSessions", "title": "Manage Sessions…", "category": "Ghostty" }
+      { "command": "codeGty.manageSessions", "title": "Manage Sessions…", "category": "Ghostty" },
+      { "command": "codeGty.switchSettingsProfile", "title": "Switch Settings Profile…", "category": "Ghostty" },
+      { "command": "codeGty.resetTerminalSettings", "title": "Reset Terminal Settings", "category": "Ghostty" }
     ],
     "menus": {
       "webview/context": [
@@ -143,6 +145,58 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Keep terminal sessions running when the window reloads or closes, and reattach them when the workspace opens again (like tmux). Sessions live in a per-user sidecar daemon; **Ghostty: Manage Sessions…** lists them, opens one in this window (taking it from another) or kills it. When not set, follows `#terminal.integrated.enablePersistentSessions#`. Takes effect after a reload."
+        },
+        "codeGty.settingsProfiles": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": { "type": "object" },
+          "markdownDescription": "Named settings profiles. Each is an object of settings, as in `settings.json`; only the appearance keys apply (`codeGty.fontFamily`, `codeGty.fontSize`, `codeGty.colors`, `codeGty.highlightCursorLine`, and the `terminal.integrated` font, cursor, scrollback, contrast and bell settings). A terminal takes one with **Ghostty: Switch Settings Profile…**, or a program can with `OSC 1337 ; SetProfile=<name>`. Example: `\"Presenter\": { \"codeGty.fontSize\": 22 }`."
+        },
+        "codeGty.settingsProfile": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The settings profile new terminals start with, and terminals that have not switched follow: empty for none, a name from `#codeGty.settingsProfiles#`, `NAME:<name>`, `SETTINGS_PATH:<absolute path to a JSON file>`, `SETTINGS_PTR:<absolute path>:<JSON Pointer>` (an object inside the file), or `SETTINGS_INLINE:<base64 JSON>`. Files may have comments."
+        },
+        "codeGty.programSettings": {
+          "type": "string",
+          "enum": ["save", "tab", "off"],
+          "enumDescriptions": [
+            "Programs may change how a terminal looks (for that terminal only), and save changes when the request is signed (`gty ... --persist`).",
+            "Programs may change how a terminal looks, for that terminal only. Nothing a program sends is saved.",
+            "Programs may not change a terminal's settings at all: sequences such as `SetColors`, `CursorShape`, `SetProfile`, OSC 50 sets, and the `gty` commands that change settings are refused. Queries still answer."
+          ],
+          "default": "save",
+          "markdownDescription": "What programs in the terminal may do to its settings, with iTerm2 sequences (`SetColors`, `CursorShape`, `HighlightCursorLine`, `ClearScrollback`, `SetProfile`), OSC 50 (the font and the cursor) and the `Gty.Ctl` control channel. Queries (`OSC 50 ; ?`, `ReportVariable`, `gty get`) are always answered."
+        },
+        "codeGty.downloads": {
+          "type": "string",
+          "enum": ["ask", "off"],
+          "enumDescriptions": [
+            "When a program offers a file (`OSC 1337 ; File=...;inline=0`), show a message naming it and its size; **Save...** then opens the save dialog (the native app saves to the Downloads folder, browser mode downloads it in the browser).",
+            "Ignore files that programs offer."
+          ],
+          "default": "ask",
+          "markdownDescription": "What happens when a program offers a file with the iTerm2 sequence `OSC 1337 ; File=...;inline=0` (or its multipart form). Files over 16 MB are refused. Not affected by `#codeGty.programSettings#`."
+        },
+        "codeGty.openUrl": {
+          "type": "string",
+          "enum": ["ask", "off"],
+          "enumDescriptions": [
+            "When a program asks to open a link (`OSC 1337 ; OpenURL=:<base64>`), show a message with the address; **Open** opens it. Only `http` and `https` addresses.",
+            "Ignore requests to open links."
+          ],
+          "default": "ask",
+          "markdownDescription": "What happens when a program asks to open a web address with the iTerm2 sequence `OSC 1337 ; OpenURL=:<base64>`. Not affected by `#codeGty.programSettings#`."
+        },
+        "codeGty.cli": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Put a `gty` command on `PATH` in new terminals (appended, so an installed gty app still wins): `gty font`, `gty set`, `gty get`, `gty unset` and `gty profile` change the terminal they run in. It runs this extension's sidecar (`gty-sidecar ctl`). The command names are provisional."
+        },
+        "codeGty.highlightCursorLine": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Draw a band behind the row the cursor is on. A program can also turn it on for one terminal with the iTerm2 sequence `OSC 1337 ; HighlightCursorLine=yes`."
         },
         "codeGty.images": {
           "type": "boolean",

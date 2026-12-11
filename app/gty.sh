@@ -25,6 +25,10 @@
 #   browser         browser mode
 #
 #   gty [args...]        the app (or gty --version, gty --server ...)
+#   gty font|set|get|unset|profile|token ...
+#                        change the terminal this runs in: always browser
+#                        mode's program (static, so it runs where WebKitGTK is
+#                        missing), with no viewer choice or library check
 #   GTY_SKIP_CHECK=1     skip the library check
 #   GTY_NO_MEMFD=1       always run from ~/.cache/gty/bin
 
@@ -162,25 +166,34 @@ settings_file() {
     echo "${XDG_CONFIG_HOME:-${HOME:-}/.config}/code-gty/settings.json"
 }
 
+# The terminal control words (PLAN-osc1337-osc50-control §8.3): they need no
+# window, so the viewer and the libraries do not matter.
+cli=
+case ${1:-} in
+    font | set | get | unset | profile | token) cli=yes ;;
+esac
+
 # The viewer: the command line, then GTY_VIEWER, then the settings (the
 # "gty.viewer" key; the programs read the rest of the file themselves).
 viewer=
-for a in "$@"; do
-    case $a in
-        --browser | --browser=*) viewer=browser ;;
-        --webview) viewer=webview ;;
+if [ -z "$cli" ]; then
+    for a in "$@"; do
+        case $a in
+            --browser | --browser=*) viewer=browser ;;
+            --webview) viewer=webview ;;
+        esac
+    done
+    if [ -z "$viewer" ]; then
+        viewer=${GTY_VIEWER:-}
+    fi
+    if [ -z "$viewer" ] && [ -r "$(settings_file)" ]; then
+        viewer=$(sed -n 's/.*"gty\.viewer"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$(settings_file)" | head -n 1)
+    fi
+    case ${viewer:-auto} in
+        auto | webview | browser) viewer=${viewer:-auto} ;;
+        *) die "unknown viewer \"$viewer\" (auto, webview or browser)" ;;
     esac
-done
-if [ -z "$viewer" ]; then
-    viewer=${GTY_VIEWER:-}
 fi
-if [ -z "$viewer" ] && [ -r "$(settings_file)" ]; then
-    viewer=$(sed -n 's/.*"gty\.viewer"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$(settings_file)" | head -n 1)
-fi
-case ${viewer:-auto} in
-    auto | webview | browser) viewer=${viewer:-auto} ;;
-    *) die "unknown viewer \"$viewer\" (auto, webview or browser)" ;;
-esac
 
 
 # Runs the app ($1 = app) or browser mode ($1 = browser) with the rest of
@@ -253,7 +266,9 @@ case " $GTY_ARCHES " in
     *" $machine "*) ;;
     *) die "this is gty-$GTY_PLATFORM, for $GTY_ARCHES machines, and this one is $machine" ;;
 esac
-# Browser mode is static: no loader or libraries to check.
+# Browser mode is static: no loader or libraries to check. It also runs
+# the control words, before it reads the page.
+[ -n "$cli" ] && run browser "$@"
 [ "$viewer" = browser ] && run browser "$@"
 # The app's dynamic loader (its ELF interpreter): missing when this is the
 # wrong C library, or 32-bit ARM on a 64-bit system without armhf libraries.

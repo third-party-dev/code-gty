@@ -1,0 +1,45 @@
+## Report (step 6a, attempt 1, step agent sonnet / high)
+- status: DONE
+- files:
+  - created: extension/src/core/ctl.ts (Gty.Ctl channel), extension/test/unit/ctl.test.ts (25 tests), extension/test/conformance/ctlChannel.test.ts (2 tests, real sidecar)
+  - changed:
+    - extension/src/engine/hostEngine.ts: a Gty.Ctl request returning a Promise holds the stream until answered (`awaitingControl`, `MAX_CONTROL_WAIT_MS` 15000); public `replyOsc(body, terminator)`; `control()` returns the Promise.
+    - extension/src/core/session.ts:
+      - the `Gty.Ctl` case, `ctl()`, `ctlContext()`;
+      - `programSettings()` and `mayChangeTab()` gate the §5.2 sequences and OSC 50 sets;
+      - public `changeOverrides(pairs, unsets)`.
+    - extension/src/core/platform.ts: optional `ui`, `inspectSetting`.
+    - extension/src/session.ts: VS Code `ui` (Web = code-server), `inspectSetting`.
+    - extension/native/platform.ts: `ui` (`browser`/`app`), `inspectSetting` (key in `boot.settings` = `file`).
+    - extension/package.json: `codeGty.programSettings` (`save` default, `tab`, `off`).
+    - app/assets/app.js(.map): regenerated (D-1-23).
+- tests added or changed: none changed.
+  - Unit ctl.test.ts:
+    - envelope decode/encode;
+    - `hello` byte for byte (ST and BEL, four UIs);
+    - `get`: layers, per-colour layers, all keys, read-only keys, refused keys;
+    - `set` and `unset` (key, colour, `all`);
+    - `font`: family, size, step, all-or-nothing, 6..72, query, OSC 50 round trip;
+    - `profile`: query, name, `NAME:`, clear, PATH/PTR/INLINE, and the error codes; no file content in replies; ignored keys capped;
+    - waiting replies come before a later DA1; the 15 s give-up;
+    - persist/proof → `notTrusted` with `reason`, tab changed;
+    - `challenge` → `noPersist`;
+    - malformed requests (reply only with a readable id), hostile ids;
+    - `programSettings` off/tab/save for sequences and Gty.Ctl.
+  - Conformance ctlChannel.test.ts: the shell `printf`s 19 requests; 17 replies are checked byte for byte in order, before DA1; a second run with `programSettings` `off`.
+- checks run:
+  - G-ts commands → 0 (unit 209 pass; webview.js 222,542 bytes)
+  - `cargo build` → ok
+  - `npm run test:conformance` → 48 pass, 6 skipped
+  - with `GTY_TERMSEQ=1` → 49 pass, 5 skipped
+  - Flake: about 25 unit runs, 4 failed, all in file-reading profile tests (settingsProfile.test.ts tests 171, 172, 174, 175, and ctl.test.ts before its fix). Cause: `until()` waits 400 `setImmediate` turns for a real fs read through the thread pool. ctl.test.ts's own `until` now waits 5 s of real time (green over 20 runs). settingsProfile.test.ts (step 5) has the same race and was left, since existing tests may not be changed.
+- decisions: D-6a-1 … D-6a-15 in docs/plans/osc-control-decisions.md.
+- facts found:
+  - OSC 1337 dotted keys in iTerm2/WezTerm/Konsole: not checkable here (deferred).
+  - Residual leak by plan design: a `profile` request with a file path answers `badSettingsFile`, whose message says whether a path exists or parses as JSON (never contents); `ignored` names top-level keys of a file that parses (capped). Any output can ask this. `programSettings: off` closes it. For the security review.
+  - Under `off`, each refused sequence logs once per kind per tab at info level.
+- deferred to a person:
+  - Review D-6a-4 (narrower `get`), D-6a-8 (`unset` `all`), D-6a-11 (engine waits for Gty.Ctl).
+  - Step 6b: the single "request, then DA1" flow works for every op, but waiting ops can hold DA1's answer up to 15 s (the plan's 10 s CLI wait fits).
+  - VS Code, Remote, code-server: `Platform.ui` (`vscode` vs `code-server`) and `inspectSetting` scopes.
+  - Native app and browser mode: `ui` and `inspectSetting` are typechecked only; app/src/main.rs not compiled (D-4-14).

@@ -8,7 +8,7 @@
 // hostEngine.ts does the stream handling.
 
 import type { DecodedImage } from '../core/sidecarClient';
-import { encodeBase64 } from '../shared/base64';
+import { decodeBase64, encodeBase64 } from '../shared/base64';
 
 // ---- recognising the sequences -------------------------------------------------
 
@@ -40,6 +40,17 @@ export interface ItermArgs {
   width: string;
   height: string;
   preserveAspectRatio: boolean;
+  /** `name=` (base64 of the file name, UTF-8), decoded; undefined when absent or not valid base64 text. */
+  name: string | undefined;
+}
+
+function decodeName(b64text: string | undefined): string | undefined {
+  if (!b64text) return undefined;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(decodeBase64(b64text));
+  } catch {
+    return undefined;
+  }
 }
 
 /** `key=value;key=value` (the part before `:` in `File=...:`). */
@@ -54,6 +65,7 @@ export function parseItermArgs(s: string): ItermArgs {
     width: kv.get('width') ?? 'auto',
     height: kv.get('height') ?? 'auto',
     preserveAspectRatio: kv.get('preserveAspectRatio') !== '0',
+    name: decodeName(kv.get('name')),
   };
 }
 

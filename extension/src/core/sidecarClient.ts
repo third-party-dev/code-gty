@@ -42,7 +42,12 @@ export interface SessionInfo {
   cols: number;
   rows: number;
   created: number;
-  meta: { title?: string; cwd?: string; name?: string; workspace?: string } | null;
+  /**
+   * What the owning window saved with its last checkpoint. The settings
+   * layers (`overrides`, `profile`, `startProfile`) are checked again when
+   * restored.
+   */
+  meta: { title?: string; cwd?: string; name?: string; workspace?: string; overrides?: unknown; profile?: unknown; startProfile?: unknown; remoteHost?: unknown; userVars?: unknown; ctlToken?: unknown } | null;
 }
 
 /** A claimed session's state. */

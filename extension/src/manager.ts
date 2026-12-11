@@ -9,9 +9,10 @@ import { EnvPatch } from './env';
 import type { Platform } from './core/platform';
 import { CreateOptions, SessionHost, TerminalSession, vscodePlatform } from './session';
 import { defaultDaemonDir } from './daemon';
+import { ensureLocalKey } from './ctlKey';
 import type { SidecarClient as Sidecar } from './core/sidecarClient';
 import { SessionInfo, SidecarClient } from './sidecar';
-import { locateSidecar } from './sidecarBinary';
+import { cliDirFor, locateSidecar, writeCliShims } from './sidecarBinary';
 import { affectsWebview, LaunchPlan, planLaunch } from './terminalConfig';
 import { renderTerminalHtml } from './html';
 import { PersistedState } from './shared/messages';
@@ -31,11 +32,19 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
   private readonly sequenceEmitter = new vscode.EventEmitter<{ session: TerminalSession; sequence: UnknownSequence }>();
   /** OSC and APC sequences libghostty-vt does not implement, for other extensions. */
   readonly onDidReceiveSequence = this.sequenceEmitter.event;
+  private readonly userVarEmitter = new vscode.EventEmitter<{ session: TerminalSession; name: string; value: string }>();
+  /** OSC 1337 SetUserVar, for other extensions. */
+  readonly onDidChangeUserVar = this.userVarEmitter.event;
+  private readonly profileEmitter = new vscode.EventEmitter<{ session: TerminalSession; profile: string | undefined }>();
+  readonly onDidChangeSettingsProfile = this.profileEmitter.event;
   readonly extensionUri: vscode.Uri;
   readonly extensionVersion: string;
   private module: WebAssembly.Module | undefined;
   private readonly statusItem: vscode.StatusBarItem;
   private closing = false;
+  /** The `gty` shim's directory, once written for the sidecar in use (§8.4). */
+  private cliDir: string | undefined;
+  private cliFor: string | undefined;
   readonly platform: Platform;
 
   constructor(
@@ -52,13 +61,15 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
       this.openEmitter,
       this.closeEmitter,
       this.sequenceEmitter,
+      this.userVarEmitter,
+      this.profileEmitter,
       this.statusItem,
       vscode.window.onDidChangeActiveColorTheme((t) => {
         const dark = t.kind === vscode.ColorThemeKind.Dark || t.kind === vscode.ColorThemeKind.HighContrast;
         for (const s of this.sessions) s.colorSchemeChanged(dark);
       }),
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (affectsWebview(e)) for (const s of this.sessions) s.pushConfig();
+        if (affectsWebview(e)) for (const s of this.sessions) void s.settingsReloaded().catch((err: Error) => this.log.error(`settings changed: ${err.message}`));
       }),
       vscode.window.tabGroups.onDidChangeTabs(() => this.scheduleOrphanScan()),
       vscode.window.tabGroups.onDidChangeTabGroups(() => this.scheduleOrphanScan()),
@@ -159,6 +170,8 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
       const override = vscode.workspace.getConfiguration('codeGty').get<string | null>('sidecarPath');
       const bin = locateSidecar(this.context.extensionPath, override);
       if (!bin.verified) this.log.warn(`Using unverified sidecar at ${bin.path}`);
+      this.prepareCli(bin.path);
+      this.prepareLocalKey();
       const options = {
         log: (line: string) => this.log.info(line),
         onDied: (reason: string) => {
@@ -178,6 +191,19 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     const clear = () => (this.starting = undefined);
     this.starting.then(clear, clear);
     return this.starting;
+  }
+
+  /**
+   * The local secret for signed saves (§9.1), in the daemon's directory: made
+   * here if neither the daemon nor the native app has made it yet (always the
+   * case with persistentSessions off). Without it, saves need the token.
+   */
+  private prepareLocalKey(): void {
+    try {
+      ensureLocalKey(defaultDaemonDir());
+    } catch (e) {
+      this.log.warn(`No local secret for gty --persist (${(e as Error).message}); saves need GTY_CTL_TOKEN`);
+    }
   }
 
   get shuttingDown(): boolean {
@@ -206,6 +232,14 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     this.sequenceEmitter.fire({ session: s, sequence });
   }
 
+  onProfileChanged(session: TerminalSession, profile: string | undefined): void {
+    this.profileEmitter.fire({ session, profile });
+  }
+
+  onUserVar(session: TerminalSession, name: string, value: string): void {
+    this.userVarEmitter.fire({ session, name, value });
+  }
+
   /** Shows what the active terminal's program reports (OSC 7501) in the status bar. */
   onStatusChanged(s: TerminalSession): void {
     const active = this.activeSession;
@@ -223,11 +257,33 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     this.statusItem.show();
   }
 
-  planLaunch(cwd: string | undefined, opts: CreateOptions): LaunchPlan {
+  planLaunch(cwd: string | undefined, opts: CreateOptions, ctl?: { token?: string }): LaunchPlan {
     const env: EnvPatch = {};
     for (const patch of this.contributed.values()) Object.assign(env, patch);
     Object.assign(env, opts.env ?? {});
-    return planLaunch(this.context.extensionPath, cwd, { shellPath: opts.shellPath, shellArgs: opts.shellArgs, env });
+    const cli = vscode.workspace.getConfiguration('codeGty').get<boolean>('cli', true) ? this.cliDir : undefined;
+    return planLaunch(this.context.extensionPath, cwd, { shellPath: opts.shellPath, shellArgs: opts.shellArgs, env }, cli, ctl?.token);
+  }
+
+  /**
+   * Writes the `gty` shim for this sidecar (PLAN-osc1337-osc50-control §8.4):
+   * next to it, or in the extension's storage if that directory cannot be
+   * written. Without either, terminals get no `gty` (logged once).
+   */
+  private prepareCli(sidecar: string): void {
+    if (this.cliFor === sidecar) return;
+    this.cliFor = sidecar;
+    this.cliDir = undefined;
+    const dirs = [cliDirFor(sidecar), path.join(this.context.globalStorageUri.fsPath, 'cli')];
+    for (const dir of dirs) {
+      try {
+        this.cliDir = writeCliShims(dir, sidecar);
+        return;
+      } catch (e) {
+        this.log.info(`Cannot write the gty command into ${dir}: ${(e as Error).message}`);
+      }
+    }
+    this.log.warn('No gty command in the terminals: neither directory could be written');
   }
 
   renderHtml(webview: vscode.Webview): string {

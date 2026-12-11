@@ -4,6 +4,7 @@
 
 import { defaultPassThrough, fullScreenPassThrough, Platform } from '../shared/keys';
 import type { WebviewConfig } from '../shared/messages';
+import { clamp, isFontWeightString, layeredReader, LIMITS, SettingsLayers } from './control';
 
 /** Bundled in media/fonts and declared in media/webview.css. Keep in sync with package.json. */
 export const BUNDLED_FONT = "'IosevkaTerm Nerd Font Mono', monospace";
@@ -15,7 +16,12 @@ export type SettingsSection = 'terminal.integrated' | 'codeGty' | 'editor';
 /** A setting's value, or undefined when not set (and without a default of its own). */
 export type SettingsReader = (section: SettingsSection, key: string) => unknown;
 
-export function buildWebviewConfig(read: SettingsReader, platform: Platform): WebviewConfig {
+/**
+ * The page's config. With `layers`, a tab's settings profile and overrides
+ * are read before the settings themselves (./control.ts).
+ */
+export function buildWebviewConfig(settings: SettingsReader, platform: Platform, layers?: SettingsLayers): WebviewConfig {
+  const read = layeredReader(settings, layers);
   const reader = (section: SettingsSection) => ({
     get: <T>(key: string, fallback?: T): T => (read(section, key) ?? fallback) as T,
   });
@@ -32,21 +38,22 @@ export function buildWebviewConfig(read: SettingsReader, platform: Platform): We
       ? t.get<string>('fontFamily') || editor.get<string>('fontFamily') || BUNDLED_FONT
       : gtyFont?.trim() || BUNDLED_FONT;
   const rightClickDefault = platform === 'windows' ? 'copyPaste' : platform === 'mac' ? 'selectWord' : 'default';
-  const weight = (v: unknown, fallback: string) => (typeof v === 'number' ? String(v) : typeof v === 'string' && /^(normal|bold|[1-9]00)$/.test(v) ? v : fallback);
+  const weight = (v: unknown, fallback: string) => (typeof v === 'number' ? String(v) : isFontWeightString(v) ? v : fallback);
   return {
     fontFamily,
     fontSize: g.get<number | null>('fontSize') || t.get<number>('fontSize') || editor.get<number>('fontSize') || 14,
-    lineHeight: clamp(t.get<number>('lineHeight', 1), 1, 3),
-    letterSpacing: clamp(t.get<number>('letterSpacing', 0), -5, 20),
+    lineHeight: clamp(t.get<number>('lineHeight', 1), ...LIMITS.lineHeight),
+    letterSpacing: clamp(t.get<number>('letterSpacing', 0), ...LIMITS.letterSpacing),
     fontWeight: weight(t.get('fontWeight'), 'normal'),
     fontWeightBold: weight(t.get('fontWeightBold'), 'bold'),
     cursorStyle: cursor === 'line' ? 'bar' : cursor === 'underline' ? 'underline' : 'block',
     cursorBlink: t.get<boolean>('cursorBlinking', false),
-    cursorWidth: clamp(t.get<number>('cursorWidth', 1), 1, 10),
-    scrollback: clamp(t.get<number>('scrollback', 1000), 0, 1_000_000),
+    cursorWidth: clamp(t.get<number>('cursorWidth', 1), ...LIMITS.cursorWidth),
+    scrollback: clamp(t.get<number>('scrollback', 1000), ...LIMITS.scrollback),
     drawBoldTextInBrightColors: t.get<boolean>('drawBoldTextInBrightColors', true),
-    minimumContrastRatio: clamp(t.get<number>('minimumContrastRatio', 4.5), 1, 21),
+    minimumContrastRatio: clamp(t.get<number>('minimumContrastRatio', 4.5), ...LIMITS.minimumContrastRatio),
     customGlyphs: t.get<boolean>('customGlyphs', true),
+    highlightCursorLine: g.get<boolean>('highlightCursorLine', false),
     wordSeparators: t.get<string>('wordSeparators', ' ()[]{}\',"`─‘’“”|'),
     kittyKeyboard: g.get<boolean>('kittyKeyboard', true),
     images: g.get<boolean>('images', true),
@@ -66,9 +73,5 @@ export function buildWebviewConfig(read: SettingsReader, platform: Platform): We
     platform,
     accessibility: editor.get<string>('accessibilitySupport') === 'on',
   };
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
 }
 

@@ -23,6 +23,10 @@ export interface GtyTerminal {
   readonly cwd: string | undefined;
   /** Exit code of the last command (OSC 133;D), if the shell reported one. */
   readonly lastExitCode: number | undefined;
+  /** The variables the terminal's programs set with OSC 1337 `SetUserVar` (at most 64, each up to 4 KiB). */
+  readonly userVars: Readonly<Record<string, string>>;
+  /** The terminal's settings profile spec (`codeGty.settingsProfile` or one a program or command switched to); undefined when it has none. */
+  readonly settingsProfile: string | undefined;
   /** The visible screen as plain text. */
   readScreen(): string;
   /** Screen and scrollback as plain text (last `lines` lines). */
@@ -49,6 +53,10 @@ export interface CodeGtyApi {
    * everything after `ESC ]`, raw. APC sequences come with `id` 'apc'.
    */
   readonly onDidReceiveSequence: vscode.Event<{ terminal: GtyTerminal; id: string; content: Uint8Array }>;
+  /** A program set a user variable with OSC 1337 `SetUserVar=<name>=<base64>` (also fires when it is set again to a new value). */
+  readonly onDidChangeUserVar: vscode.Event<{ terminal: GtyTerminal; name: string; value: string }>;
+  /** A terminal's settings profile changed: `OSC 1337 SetProfile`, a command, or a setting it follows. `profile` is the spec, undefined for none. */
+  readonly onDidChangeSettingsProfile: vscode.Event<{ terminal: GtyTerminal; profile: string | undefined }>;
 }
 
 export function createApi(manager: TerminalManager): CodeGtyApi {
@@ -68,6 +76,12 @@ export function createApi(manager: TerminalManager): CodeGtyApi {
         },
         get lastExitCode() {
           return s.lastExitCode;
+        },
+        get userVars() {
+          return s.userVariables;
+        },
+        get settingsProfile() {
+          return s.settingsProfile;
         },
         readScreen: () => s.screenText(),
         readOutput: (lines) => s.recentOutput(lines),
@@ -99,6 +113,10 @@ export function createApi(manager: TerminalManager): CodeGtyApi {
       return s ? wrap(s) : undefined;
     },
     contributeEnvironment: (key, variables) => manager.contributeEnvironment(key, variables),
+    onDidChangeUserVar: (listener, thisArgs, disposables) =>
+      manager.onDidChangeUserVar(({ session, name, value }) => listener.call(thisArgs, { terminal: wrap(session), name, value }), undefined, disposables),
+    onDidChangeSettingsProfile: (listener, thisArgs, disposables) =>
+      manager.onDidChangeSettingsProfile(({ session, profile }) => listener.call(thisArgs, { terminal: wrap(session), profile }), undefined, disposables),
     onDidReceiveSequence: (listener, thisArgs, disposables) =>
       manager.onDidReceiveSequence(
         ({ session, sequence }) => {

@@ -1,0 +1,137 @@
+## git status --porcelain
+ M Dockerfile
+ M app/Cargo.lock
+ M app/assets/app.js
+ M app/assets/app.js.map
+ M app/browser/Cargo.lock
+ M app/browser/src/main.rs
+ M app/gty.sh
+ M app/src/main.rs
+ M app/test/run.sh
+ M extension/media/webview.css
+ M extension/native/boot.ts
+ M extension/native/host.ts
+ M extension/native/ipc.ts
+ M extension/native/launch.ts
+ M extension/native/platform.ts
+ M extension/package.json
+ M extension/scripts/build.mjs
+ M extension/src/api.ts
+ M extension/src/core/config.ts
+ M extension/src/core/platform.ts
+ M extension/src/core/session.ts
+ M extension/src/core/sidecarClient.ts
+ M extension/src/engine/hostEngine.ts
+ M extension/src/engine/imageBridge.ts
+ M extension/src/env.ts
+ M extension/src/extension.ts
+ M extension/src/manager.ts
+ M extension/src/session.ts
+ M extension/src/shared/messages.ts
+ M extension/src/sidecarBinary.ts
+ M extension/src/terminalConfig.ts
+ M extension/term/renderer.ts
+ M extension/term/terminal.ts
+ M extension/test/unit/host.test.ts
+ M extension/test/webview/webview.test.ts
+ M extension/vt/selection.ts
+ M extension/webview/main.ts
+ M sidecar/Cargo.lock
+ M sidecar/Cargo.toml
+ M sidecar/src/lib.rs
+ M sidecar/src/native/boot.rs
+ M sidecar/src/native/browser.rs
+ M sidecar/src/native/mod.rs
+ M sidecar/src/server.rs
+ M termseq.py
+?? app/test/cli.sh
+?? docs/plans/
+?? extension/src/core/control.ts
+?? extension/src/core/ctl.ts
+?? extension/src/core/downloads.ts
+?? extension/src/core/sign.ts
+?? extension/src/ctlKey.ts
+?? extension/src/engine/iterm.ts
+?? extension/src/engine/osc50.ts
+?? extension/src/engine/translate.ts
+?? extension/src/readText.ts
+?? extension/test/conformance/annotations.test.ts
+?? extension/test/conformance/cli.test.ts
+?? extension/test/conformance/consent.test.ts
+?? extension/test/conformance/control.test.ts
+?? extension/test/conformance/ctlChannel.test.ts
+?? extension/test/conformance/info.test.ts
+?? extension/test/conformance/look.test.ts
+?? extension/test/conformance/profile.test.ts
+?? extension/test/conformance/realSession.ts
+?? extension/test/conformance/sign.test.ts
+?? extension/test/conformance/termseq-expected.json
+?? extension/test/conformance/termseq.test.ts
+?? extension/test/unit/annotations.test.ts
+?? extension/test/unit/cliShim.test.ts
+?? extension/test/unit/consent.test.ts
+?? extension/test/unit/control.test.ts
+?? extension/test/unit/controlFacts.test.ts
+?? extension/test/unit/ctl.test.ts
+?? extension/test/unit/ctlKey.test.ts
+?? extension/test/unit/lookControl.test.ts
+?? extension/test/unit/nativeAttention.test.ts
+?? extension/test/unit/nativeSettings.test.ts
+?? extension/test/unit/oscControl.test.ts
+?? extension/test/unit/session1337.test.ts
+?? extension/test/unit/sessionSettings.test.ts
+?? extension/test/unit/settingsProfile.test.ts
+?? extension/test/unit/sign.test.ts
+?? extension/vt/annotations.ts
+?? extension/vt/tracked.ts
+?? gty-linux-x64
+?? sidecar/src/native/ctl.rs
+?? sidecar/src/native/settings.rs
+
+## git diff --stat
+ Dockerfile                             |    7 +-
+ app/Cargo.lock                         |   60 +-
+ app/assets/app.js                      | 4476 ++++++++++++++++++++++++++------
+ app/assets/app.js.map                  |    8 +-
+ app/browser/Cargo.lock                 |   64 +-
+ app/browser/src/main.rs                |   11 +-
+ app/gty.sh                             |   45 +-
+ app/src/main.rs                        |   74 +-
+ app/test/run.sh                        |   23 +-
+ extension/media/webview.css            |   16 +
+ extension/native/boot.ts               |    2 +
+ extension/native/host.ts               |   13 +-
+ extension/native/ipc.ts                |   30 +-
+ extension/native/launch.ts             |    5 +-
+ extension/native/platform.ts           |   74 +-
+ extension/package.json                 |   56 +-
+ extension/scripts/build.mjs            |    2 +-
+ extension/src/api.ts                   |   18 +
+ extension/src/core/config.ts           |   25 +-
+ extension/src/core/platform.ts         |   64 +-
+ extension/src/core/session.ts          | 1029 +++++++-
+ extension/src/core/sidecarClient.ts    |    7 +-
+ extension/src/engine/hostEngine.ts     |  283 +-
+ extension/src/engine/imageBridge.ts    |   14 +-
+ extension/src/env.ts                   |   31 +
+ extension/src/extension.ts             |   27 +
+ extension/src/manager.ts               |   64 +-
+ extension/src/session.ts               |   69 +-
+ extension/src/shared/messages.ts       |   35 +-
+ extension/src/sidecarBinary.ts         |   60 +
+ extension/src/terminalConfig.ts        |   19 +-
+ extension/term/renderer.ts             |   48 +-
+ extension/term/terminal.ts             |  149 +-
+ extension/test/unit/host.test.ts       |   19 +
+ extension/test/webview/webview.test.ts |  249 ++
+ extension/vt/selection.ts              |    2 +-
+ extension/webview/main.ts              |    6 +-
+ sidecar/Cargo.lock                     |   64 +-
+ sidecar/Cargo.toml                     |    6 +-
+ sidecar/src/lib.rs                     |    7 +-
+ sidecar/src/native/boot.rs             |  232 ++
+ sidecar/src/native/browser.rs          |   58 +-
+ sidecar/src/native/mod.rs              |   18 +-
+ sidecar/src/server.rs                  |    4 +
+ termseq.py                             |  809 +++++-
+ 45 files changed, 7355 insertions(+), 1027 deletions(-)

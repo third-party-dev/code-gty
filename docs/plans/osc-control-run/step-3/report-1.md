@@ -1,0 +1,46 @@
+## Report (step 3, attempt 1, step agent sonnet / medium)
+- status: DONE
+- files:
+  - created: extension/src/engine/translate.ts, extension/test/unit/lookControl.test.ts, extension/test/conformance/look.test.ts
+  - changed:
+    - extension/src/core/session.ts: `control()` acts on CursorShape, SetColors, HighlightCursorLine, ClearScrollback and every OSC 50 set form. It also holds the tab colour and re-applies it in `bindView`.
+    - extension/src/engine/hostEngine.ts: `injectNow()`.
+    - extension/src/core/platform.ts: `setTabColor(view, color)`.
+    - extension/src/session.ts: VS Code `PanelView.setTabColor`.
+    - extension/native/platform.ts: no-op `setTabColor`.
+    - extension/src/shared/messages.ts, extension/src/core/config.ts, extension/webview/main.ts, extension/term/renderer.ts: `highlightCursorLine` and the band.
+    - extension/package.json: `codeGty.highlightCursorLine`, default false.
+    - extension/test/conformance/realSession.ts: `posts` and `tabColors` outputs.
+    - extension/test/unit/oscControl.test.ts, sessionSettings.test.ts: only a `setTabColor` platform stub added (verified by the orchestrator).
+    - extension/test/webview/webview.test.ts: `highlightCursorLine: false` in the base CONFIG, plus 2 new tests (no lines removed).
+    - app/assets/app.js(.map): regenerated (D-1-23).
+  - not changed: termseq-expected.json.
+- tests added or changed: no existing test changed, skipped or loosened.
+  - Unit lookControl.test.ts (22):
+    - DECSCUSR, OSC 10/11/12/4/112, CSI 3 J byte for byte; colour value forms; every SetColors key.
+    - Session with the real engine:
+      - CursorShape in place (`A ESC ] CAN ESC[6 q B`) and in the engine's cursor state.
+      - fg/bg/curbg and resets; palette names, `i:N`, OSC 104; invalid/ignored forms change nothing.
+      - selbg/selfg/curfg; `preset=`; tab colour; HighlightCursorLine; ClearScrollback.
+      - OSC 50: query → set round trip exact (several font settings); set, `xft:`, size range, `#±n` clamps, `#0`/`#`, `#n`; the Konsole forms.
+      - Reload: overrides are in the checkpoint and restored on claim; RIS clears them.
+  - Webview (2): the cursor-line band (cursor row only, follows the cursor, hidden cursor, config off, first config).
+  - Conformance look.test.ts (8), real sidecar, one per observed termseq id: osc1337_cursorshape (×2), osc1337_setcolors, osc1337_cursorline, osc50_font_set, osc50_font_menu, osc50_cursorshape, osc50_cursorcolor. Each checks injected bytes, engine state, pushed config, tab colours, replies, and a clean screen.
+- checks run:
+  - G-ts commands → 0 (webview.js 222,542 bytes; unit 132 pass)
+  - `cargo build` → 0
+  - `GTY_TERMSEQ=1 npm run test:conformance` → 34 pass, 5 skipped
+  - `CHROMIUM_PATH=/usr/bin/google-chrome npm run test:webview` → 27 pass (Chromium only)
+- decisions: D-3-1 … D-3-16 in docs/plans/osc-control-decisions.md.
+- facts found:
+  - Observed termseq tests give SKIP in `-u` mode, deterministically, without sending anything.
+  - libghostty-vt applies OSC 10/11/12/4 and resets 104/110/111/112. DECSTR resets the cursor shape. `Terminal.foreground/background/cursorColor/palette()` and `RenderState.cursor()` expose the state.
+  - `data:` SVG as a VS Code webview panel `iconPath` is untested in real VS Code.
+- deferred to a person:
+  - In VS Code, code-server, the app window and browser mode, run `python3 termseq.py -m exec osc1337_cursorshape osc1337_setcolors osc1337_cursorline osc50_font_set osc50_font_menu osc50_cursorshape osc50_cursorcolor` and judge them:
+    - cursor shapes and the red cursor;
+    - font and size steps drawn with the right glyphs;
+    - the cursor-line band: contrast on light and dark themes, with text, selection and coloured cells on the row; Firefox and WebKit.
+  - In VS Code: the red dot as the tab icon (does a `data:` URI work as `iconPath`?) and its removal with `tab=default`.
+  - In the native app: `tab=` does nothing.
+  - Windows and macOS.

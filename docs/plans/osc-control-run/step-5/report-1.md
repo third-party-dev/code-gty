@@ -1,0 +1,62 @@
+## Report (step 5, attempt 1, step agent sonnet / medium)
+- status: DONE
+- files:
+  - created: extension/src/readText.ts, extension/test/unit/settingsProfile.test.ts, extension/test/conformance/profile.test.ts
+  - changed:
+    - extension/src/engine/iterm.ts: the no-`;` form `1337SetProfile=`.
+    - extension/src/core/control.ts: `isInlineSpec`, `specForName`, `profileLabel`, `profilePicks`; parse-error text no longer quotes file contents.
+    - extension/src/core/session.ts: SetProfile, switch queue, `settingsReloaded`, `resetTerminalSettings`, `profileChoices`, title suffix, `onProfileChanged`.
+    - extension/src/core/platform.ts: `readText?`.
+    - extension/src/session.ts: VS Code `readText`.
+    - extension/src/manager.ts, extension/src/api.ts: `onDidChangeSettingsProfile`, `settingsProfile`.
+    - extension/src/extension.ts, extension/package.json: two settings, two commands.
+    - extension/native/platform.ts, extension/native/ipc.ts: `readText` ipc.
+    - extension/test/conformance/realSession.ts: the fake platform gets `readText`.
+    - sidecar/src/native/boot.rs: `read_text`, `read_text_reply`, 3 Rust tests.
+    - sidecar/src/native/browser.rs: browser-mode ipc `readText`.
+    - app/src/main.rs: ipc `readText`, on a thread.
+    - app/assets/app.js(.map): regenerated (D-1-23).
+- tests added or changed: no existing test changed, skipped or loosened.
+  - Unit settingsProfile.test.ts (21):
+    - naming and quick pick: names, labels, `profilePicks`;
+    - `readTextFile` guards: regular file, 1 MiB cap, relative, `~`, directory, missing, non-UTF-8, BOM;
+    - classifier with and without `;`;
+    - SetProfile:
+      - specs: name, `NAME:`, BEL, no-`;`, empty clears, JSONC `SETTINGS_PATH`, `SETTINGS_PTR` (`%3A`, last-`:` split, non-object and missing pointer), INLINE;
+      - 15 refusals change nothing and get no reply;
+      - only §4.2 keys apply;
+      - file contents never reach the log or a reply;
+      - ordering with a slow file;
+      - the override rule on switch;
+    - re-resolution: names and paths re-read; a broken source keeps the old values; INLINE not re-read; edited contents keep overrides; a changed spec removes them;
+    - a tab with no own profile follows `codeGty.settingsProfile`, and a switched tab keeps its own;
+    - title suffix and events;
+    - Reset Terminal Settings;
+    - `profileChoices`.
+  - Conformance profile.test.ts (3, real sidecar): osc1337_setprofile with `Presenter`; the no-`;` form plus an unknown name; `SETTINGS_PTR` into a JSONC file, and `SETTINGS_PATH`.
+  - Rust boot.rs: `read_text_reads_a_regular_file`, `read_text_caps_the_size_at_1_mib`, `read_text_refuses_what_is_not_a_file_or_not_absolute`.
+  - termseq-expected.json: no row (observed id, D-3-17).
+- checks run:
+  - `npm ci`, typecheck, lint, build → 0 (webview.js 222,542 bytes)
+  - `npm run test:unit` → 184 pass
+  - `cargo build` → ok
+  - `GTY_TERMSEQ=1 npm run test:conformance` → 47 pass, 5 skipped
+  - sidecar clippy (default and `--features native`, `-D warnings`) → clean
+  - `cargo test` → 15 pass; `cargo test --features native` → 37 pass
+  - `cargo check` in app/ → not possible here (no dbus/WebKitGTK headers). The app/src/main.rs changes (`ReadText`, `UserEvent::Reply`) are not compiled; the same `FromPage::ReadText` and `boot::read_text_reply` are compiled in sidecar's browser.rs.
+- decisions: D-5-1 … D-5-13 in docs/plans/osc-control-decisions.md.
+- facts found:
+  - VS Code's WebviewPanel has no tab tooltip API (@types/vscode 1.90).
+  - The no-`;` form reached only `unknownSequence`; it is now classified first.
+  - `JSON.parse` error text can contain file content; fixed (D-5-12).
+  - Not checked: `showOpenDialog` in Remote and code-server giving a path on the right machine (only `file:` URIs are accepted).
+- deferred to a person:
+  - Build `app/` in Docker; a real `SETTINGS_PTR` into a JSONC file in the app window and browser mode.
+  - In VS Code, code-server and Remote:
+    - Switch Settings Profile… (quick pick; From File… path on the remote);
+    - Reset Terminal Settings;
+    - the ` — Presenter` title;
+    - `python3 termseq.py -m exec osc1337_setprofile --profile Presenter`;
+    - `onDidChangeSettingsProfile` seen by another extension.
+  - Edit the two settings in a live VS Code; open tabs follow or keep their own.
+  - Native title suffix on Windows and macOS; a Windows path in `SETTINGS_PATH`.

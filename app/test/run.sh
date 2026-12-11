@@ -3,12 +3,18 @@
 # view (WebKitGTK) and a real PTY. A test shell records what the page told
 # the PTY (its size, from the window) and what was typed into the window,
 # and the clipboard is checked both ways with xclip: a program sets it (OSC
-# 52), and Ctrl+Shift+V pastes from it.
+# 52), and Ctrl+Shift+V pastes from it. Then saving (PLAN-osc1337-osc50-
+# control §4.3, §9.1): `gty set … --persist` signed with the local secret, or
+# with the session's token alone, writes settings.json; unsigned it does not;
+# a hand edit of the file reaches the tab (§4.4).
 set -eu
 OUT=${OUT:-/tmp/out}
 mkdir -p "$OUT"
 export XDG_RUNTIME_DIR="$(mktemp -d)"
 chmod 700 "$XDG_RUNTIME_DIR"
+export XDG_CONFIG_HOME="$(mktemp -d)"
+SETTINGS="$XDG_CONFIG_HOME/code-gty/settings.json"
+NOKEY="$(mktemp -d)"
 # Containers have no user namespaces for WebKit's sandbox, and no GPU.
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_FORCE_SANDBOX=0
 export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_COMPOSITING_MODE=1
@@ -26,6 +32,13 @@ printf '\033]52;c;%s\a' "\$(printf 'set by osc 52' | base64)"
 printf 'paste here> '
 read -r line
 echo "\$line" > "$OUT/pasted"
+gty set size 17 --persist > "$OUT/persist-local" 2>&1; echo "exit \$?" >> "$OUT/persist-local"
+env -u XDG_RUNTIME_DIR TMPDIR="$NOKEY" gty set lineHeight 1.3 --persist --token "\$GTY_CTL_TOKEN" > "$OUT/persist-token" 2>&1; echo "exit \$?" >> "$OUT/persist-token"
+env -u GTY_CTL_TOKEN -u XDG_RUNTIME_DIR TMPDIR="$NOKEY" gty set scrollback 500 --persist > "$OUT/persist-none" 2>&1; echo "exit \$?" >> "$OUT/persist-none"
+cp "$SETTINGS" "$OUT/settings-saved.json"
+printf '{ "codeGty.fontSize": 19, "terminal.integrated.lineHeight": 1.3 }\\n' > "$SETTINGS"
+sleep 2.5
+gty get size > "$OUT/after-edit" 2>&1
 sleep 0.3
 exit 0
 SH
@@ -89,6 +102,14 @@ wait "$pid"
 rows=$(cut -d' ' -f1 "$OUT/size"); cols=$(cut -d' ' -f2 "$OUT/size")
 [ "$rows" -gt 10 ] && [ "$cols" -gt 40 ]
 grep -q 'TERM_PROGRAM=code-gty TERM=xterm-256color COLORTERM=truecolor CODE_GTY=1' "$OUT/env"
+for f in persist-local persist-token persist-none settings-saved.json after-edit; do echo "--- $f"; cat "$OUT/$f"; done
+grep -qx 'gty: saved codeGty.fontSize (settings file)' "$OUT/persist-local" && grep -qx 'exit 0' "$OUT/persist-local"
+grep -qx 'gty: saved terminal.integrated.lineHeight (settings file)' "$OUT/persist-token" && grep -qx 'exit 0' "$OUT/persist-token"
+grep -qx 'gty: applied to this tab; not saved: not signed locally and no GTY_CTL_TOKEN (notTrusted)' "$OUT/persist-none" && grep -qx 'exit 1' "$OUT/persist-none"
+[ "$(cat "$OUT/settings-saved.json")" = "$(printf '{\n  "codeGty.fontSize": 17,\n  "terminal.integrated.lineHeight": 1.3\n}')" ] || { echo "settings.json is not as saved"; exit 1; }
+[ "$(cat "$OUT/after-edit")" = 19 ] || { echo "the hand edit did not reach the tab"; exit 1; }
+[ "$(stat -c %a "$XDG_RUNTIME_DIR/code-gty/ctl-v1.key")" = 600 ] && [ "$(stat -c %s "$XDG_RUNTIME_DIR/code-gty/ctl-v1.key")" = 32 ]
+echo "token MACs: $(grep -o 'token MACs are checked with.*' "$OUT/gty.log" || echo 'not logged')"
 echo "--- app log"; cat "$OUT/gty.log"
 # GLib and WebKit name things "gty", however the app was started.
 [ -d "$HOME/.cache/gty" ] && ! ls -d "$HOME"/.cache/gty-* >/dev/null 2>&1 || { echo "WebKit cache not in ~/.cache/gty:"; ls -a "$HOME/.cache"; exit 1; }

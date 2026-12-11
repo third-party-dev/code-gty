@@ -84,8 +84,14 @@ export interface EnvInput {
   detectLocale: string;
   /** vscode.env.language, e.g. "en" or "de". */
   uiLanguage: string;
+  /** iTerm2's feature string (engine/iterm.ts `featureString`), set as TERM_FEATURES. */
+  termFeatures?: string;
   /** Applied in order: terminal.integrated.env.<os>, codeGty.env, profile env. */
   patches: EnvPatch[];
+  /** The directory of the `gty` shim, appended to PATH after the patches (`codeGty.cli`). */
+  cliDir?: string;
+  /** The session's token for signed saves, set as GTY_CTL_TOKEN after the patches (§9.1). */
+  ctlToken?: string;
   vars: Omit<VariableContext, 'env'>;
 }
 
@@ -108,13 +114,38 @@ export function buildEnvironment(input: EnvInput): EnvMap {
   set(env, 'TERM_PROGRAM', 'vscode', win);
   set(env, 'TERM_PROGRAM_VERSION', input.vscodeVersion, win);
   set(env, 'CODE_GTY', '1', win);
+  // What programs would otherwise ask with OSC 1337 Capabilities (iTerm2's feature reporting).
+  if (input.termFeatures) set(env, 'TERM_FEATURES', input.termFeatures, win);
 
   if (!win && shouldSetLocale(env, input.detectLocale)) {
     set(env, 'LANG', localeFor(input.uiLanguage), win);
   }
 
   for (const patch of input.patches) applyPatch(env, patch, input.vars, win);
+  if (input.cliDir) appendPath(env, input.cliDir, win);
+  // The session's own: no setting may replace it, or the CLI would sign with
+  // a token the tab does not know; one inherited from the host's environment
+  // is another tab's, so it goes even when this tab has none.
+  remove(env, 'GTY_CTL_TOKEN', win);
+  if (input.ctlToken) set(env, 'GTY_CTL_TOKEN', input.ctlToken, win);
   return env;
+}
+
+/**
+ * Adds a directory at the end of PATH (unless it is there already), so a
+ * program of the same name earlier on PATH still wins: an installed gty app
+ * over the `gty` shim (PLAN-osc1337-osc50-control §8.4).
+ */
+export function appendPath(env: EnvMap, dir: string, win: boolean): void {
+  const sep = win ? ';' : ':';
+  const current = lookup(env, 'PATH', win);
+  if (!current) {
+    set(env, 'PATH', dir, win);
+    return;
+  }
+  const same = (a: string) => (win ? a.toLowerCase() === dir.toLowerCase() : a === dir);
+  if (current.split(sep).some(same)) return;
+  set(env, 'PATH', `${current}${current.endsWith(sep) ? '' : sep}${dir}`, win);
 }
 
 function shouldSetLocale(env: EnvMap, mode: string): boolean {

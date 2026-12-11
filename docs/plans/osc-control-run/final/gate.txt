@@ -1,0 +1,8 @@
+=== G-docker-ci (2026-12-10T21:51:55+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target ci .
+GATE G-docker-ci PASS rc=0 475s
+
+=== G-audit (2026-12-10T21:51:55+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-audit .
+GATE G-audit PASS rc=0 66s
+

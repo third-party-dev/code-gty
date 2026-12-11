@@ -1,0 +1,38 @@
+=== G-ts (2026-12-10T15:00:08+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/extension && npm ci && npm run typecheck && npm run lint && npm run build && npm run test:unit
+GATE G-ts PASS rc=0 11s
+
+=== G-rs (2026-12-10T15:00:08+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty/sidecar && cargo clippy --all-targets -- -D warnings && cargo test
+GATE G-rs PASS rc=0 2s
+
+=== G-docker-unit (2026-12-10T15:00:08+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-check .
+GATE G-docker-unit PASS rc=0 0s
+
+=== G-docker-conf (2026-12-10T15:00:08+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-conformance .
+GATE G-docker-conf PASS rc=0 26s
+
+=== G-audit (2026-12-10T15:00:08+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target sidecar-audit .
+GATE G-audit PASS rc=0 1s
+
+=== G-docker-app (2026-12-10T15:00:08+00:00)
+$ cd /opt/ityssd/thirdparty-ws/code-gty && docker build --target test-app . && docker build --target test-app-deps .
+GATE G-docker-app PASS rc=0 433s
+
+=== G-cli + G-sign (2026-12-10T15:00:08+00:00)
+$ G-cli + G-sign: cargo build && node --import tsx --test test/conformance/cli.test.ts test/conformance/sign.test.ts
+ok 1 - gty-sidecar ctl in a real tab: get, font, set, profile, refusals and usage errors
+ok 2 - the VS Code shim on PATH runs the sidecar: gty font X, gty get
+ok 3 - G-sign: a second shell with no token but the local secret saves; the token alone saves; unsigned is refused and changes the tab only
+ok 4 - G-sign: a printf of the sequence is refused and changes the tab only; a captured signed request replayed, in its tab or another, is refused
+ok 5 - G-sign: gty font X --persist changes every open tab that does not override the font
+GATE G-cli+G-sign PASS rc=0
+
+=== G-cli detail: pty::answered_by_gty, pty::another_terminal_answers_only_da1 and pty::signed_saves pass in G-rs (46 pass, 1 old ignore); cli.test.ts 2/2 and sign.test.ts 3/3 pass
+=== cache note: G-docker-unit, G-docker-conf, G-audit and the docker part of G-docker-app were served from the Docker layer cache built by the step agent on identical file contents (cache keys on content), so they reflect the final tree
+=== test-diff check: only superseded 6a/6b stub expectations changed (D-7-15, D-7-16); realSession.ts and host.test.ts additions only; no new unconditional skip/#[ignore]. PASS
+=== dependency check: sidecar/Cargo.toml adds hmac 0.13, sha2 0.11, serde_json preserve_order; locks add cmov, ctutils, foldhash, hmac, sha2 and bump serde 1.0.230 / serde_json 1.0.157 (D-7-13, D-7-14, D-7-17); no npm change. PASS
+=== protected files: gty-linux-x64 mtime 2026-11-27, dist/ untouched; termseq.py and Dockerfile unchanged by this step. PASS

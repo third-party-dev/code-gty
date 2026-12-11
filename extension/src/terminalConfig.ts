@@ -6,9 +6,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { buildEnvironment, EnvMap, EnvPatch } from './env';
+import { featureFlags, featureString } from './engine/iterm';
 import { osKey, ProfileConfig, resolveShell, ShellLaunch } from './profiles';
 import { Platform } from './shared/keys';
 import { buildWebviewConfig } from './core/config';
+import type { SettingsLayers } from './core/control';
 import { WebviewConfig } from './shared/messages';
 import { injectShellIntegration } from './shellIntegration';
 
@@ -25,8 +27,8 @@ function gty(): vscode.WorkspaceConfiguration {
 
 export { BUNDLED_FONT } from './core/config';
 
-export function webviewConfig(): WebviewConfig {
-  return buildWebviewConfig((section, key) => vscode.workspace.getConfiguration(section).get(key), platformName());
+export function webviewConfig(layers?: SettingsLayers): WebviewConfig {
+  return buildWebviewConfig((section, key) => vscode.workspace.getConfiguration(section).get(key), platformName(), layers);
 }
 
 /** Settings that require the webview to rebuild or reconfigure. */
@@ -78,7 +80,15 @@ export function workspaceFolderPath(): string | undefined {
   return folder?.uri.scheme === 'file' ? folder.uri.fsPath : undefined;
 }
 
-export function planLaunch(extensionPath: string, requestedCwd?: string, overrides?: { shellPath?: string; shellArgs?: string[]; env?: EnvPatch }): LaunchPlan {
+export function planLaunch(
+  extensionPath: string,
+  requestedCwd?: string,
+  overrides?: { shellPath?: string; shellArgs?: string[]; env?: EnvPatch },
+  /** The `gty` shim's directory, for PATH (`codeGty.cli`). */
+  cliDir?: string,
+  /** The session's GTY_CTL_TOKEN (§9.1). */
+  ctlToken?: string,
+): LaunchPlan {
   const t = term();
   const key = osKey(process.platform);
   const ws = workspaceFolderPath();
@@ -119,7 +129,10 @@ export function planLaunch(extensionPath: string, requestedCwd?: string, overrid
     vscodeVersion: vscode.version,
     detectLocale: t.get<string>('detectLocale', 'auto'),
     uiLanguage: vscode.env.language,
+    termFeatures: featureString(featureFlags(<T>(k: string, d: T) => gty().get<T>(k, d))),
     patches: [t.get<EnvPatch>(`env.${key}`) ?? {}, gty().get<EnvPatch>('env') ?? {}, shell.env, overrides?.env ?? {}],
+    cliDir,
+    ctlToken,
     vars: { ...vars, cwd },
   });
 

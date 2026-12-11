@@ -8,7 +8,7 @@ import { CreateOptions, SessionHost, TerminalSession } from '../src/core/session
 import { SidecarClient } from '../src/core/sidecarClient';
 import { boot, loadBoot } from './boot';
 import { savedState } from './bridge';
-import { connect, onClose, send } from './ipc';
+import { connect, onClose, onSettings, send } from './ipc';
 import { planLaunch } from './launch';
 import { nativePlatform } from './platform';
 import { WindowView } from './view';
@@ -40,8 +40,8 @@ class NativeHost implements SessionHost {
     return this.module;
   }
 
-  planLaunch(cwd: string | undefined, opts: CreateOptions): LaunchPlan {
-    return planLaunch(boot, cwd, opts);
+  planLaunch(cwd: string | undefined, opts: CreateOptions, ctl?: { token?: string }): LaunchPlan {
+    return planLaunch(boot, cwd, opts, ctl?.token);
   }
 
   open(view: WindowView): TerminalSession {
@@ -76,6 +76,12 @@ class NativeHost implements SessionHost {
     }
   }
 
+  /** settings.json changed (§4.4): every session reads it again, as VS Code's sessions do on its event. */
+  settingsChanged(settings: Record<string, unknown>): void {
+    boot.settings = settings;
+    for (const s of this.sessions) void s.settingsReloaded();
+  }
+
   /** "Keep Running" after closing: the window stays, with the same session. */
   reopen(s: TerminalSession): void {
     s.bindView(s.view);
@@ -92,6 +98,7 @@ export async function startApp(): Promise<void> {
   const host = new NativeHost(module);
   const view = new WindowView();
   host.open(view);
+  onSettings((settings) => host.settingsChanged(settings));
   // Closing the window closes its tab, with the same confirmation as in VS Code.
   onClose(() => view.dispose());
 }
