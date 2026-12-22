@@ -15,9 +15,12 @@ import { SessionInfo, SidecarClient } from './sidecar';
 import { cliDirFor, locateSidecar, writeCliShims } from './sidecarBinary';
 import { affectsWebview, LaunchPlan, planLaunch } from './terminalConfig';
 import { renderTerminalHtml } from './html';
+import { lostSessions, TabOrigin, TabRecord } from './lostTabs';
 import { PersistedState } from './shared/messages';
 
 export const VIEW_TYPE = 'codeGty.terminal';
+/** workspaceState: the sessions this workspace's tabs show (lostTabs.ts). */
+const TABS_KEY = 'codeGty.tabs';
 
 export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializer<PersistedState> {
   private client: Sidecar | undefined;
@@ -52,6 +55,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     readonly log: vscode.LogOutputChannel,
   ) {
     this.extensionUri = context.extensionUri;
+    this.tabs = { ...context.workspaceState.get<TabRecord>(TABS_KEY) };
     this.platform = vscodePlatform(log);
     this.extensionVersion = String((context.extension?.packageJSON as { version?: string } | undefined)?.version ?? '0.0.0');
     this.statusItem = vscode.window.createStatusBarItem('codeGty.programStatus', vscode.StatusBarAlignment.Left, 50);
@@ -78,6 +82,48 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     );
     // A tab already on screen when this host starts may belong to a host that crashed.
     this.scheduleOrphanScan();
+    const lost = setTimeout(() => void this.reopenLost(), 2000);
+    context.subscriptions.push({ dispose: () => clearTimeout(lost) });
+  }
+
+  // ---- tabs VS Code did not save (lostTabs.ts) -------------------------------
+
+  private readonly tabs: TabRecord;
+  /** Sessions a tab of this host has claimed or is about to. */
+  private readonly handled = new Set<number>();
+  /** Tabs VS Code restored: it saves these again whatever happens. */
+  private readonly restoredTabs = new WeakSet<object>();
+
+  private recordTab(id: number, origin: TabOrigin | undefined): void {
+    if (this.tabs[id] === origin) return;
+    if (origin) this.tabs[id] = origin;
+    else delete this.tabs[id];
+    void this.context.workspaceState.update(TABS_KEY, { ...this.tabs }).then(undefined, (e: Error) => this.log.warn(`Could not record the open tabs: ${e.message}`));
+  }
+
+  onSessionKept(s: TerminalSession): void {
+    this.handled.add(s.id);
+    this.recordTab(s.id, this.restoredTabs.has(s) ? 'restored' : 'opened');
+  }
+
+  /** Once, at startup: reopens the terminals whose tabs went with a lost remote connection. */
+  private async reopenLost(): Promise<void> {
+    if (this.closing || !this.persistentSessions || !vscode.workspace.isTrusted || !Object.keys(this.tabs).length) return;
+    try {
+      const list = await this.listSessions();
+      // An empty list may also be a daemon that did not answer: nothing to conclude.
+      if (this.closing || !list.length) return;
+      for (const id of Object.keys(this.tabs).map(Number)) {
+        if (!this.handled.has(id) && !list.some((i) => i.id === id && !i.exited)) this.recordTab(id, undefined);
+      }
+      const shown = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith(VIEW_TYPE)).length;
+      for (const info of lostSessions(this.tabs, list, this.handled, shown - this.sessions.size)) {
+        this.log.warn(`Session ${info.id} lost its tab in the last reload; reopening it`);
+        this.attach(info, vscode.ViewColumn.Active, true);
+      }
+    } catch (e) {
+      this.log.error(`Reopening lost terminal tabs failed: ${(e as Error).message}`);
+    }
   }
 
   // ---- tabs orphaned by an extension host restart ----------------------------
@@ -298,6 +344,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
 
   onSessionClosed(s: TerminalSession): void {
     this.sessions.delete(s);
+    if (!this.closing) this.recordTab(s.id, undefined);
     if (this.active === s) this.active = [...this.sessions].pop();
     this.closeEmitter.fire(s);
   }
@@ -305,6 +352,8 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
   reopen(s: TerminalSession): void {
     const panel = this.createPanel(s.title, vscode.ViewColumn.Active);
     s.bindPanel(panel);
+    this.restoredTabs.delete(s);
+    if (this.tabs[s.id]) this.recordTab(s.id, 'opened');
     this.active = s;
   }
 
@@ -320,6 +369,8 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     }
     const claim = this.persistentSessions && typeof state?.sessionId === 'number' ? state.sessionId : undefined;
     const s = new TerminalSession(this, panel, this.nextNumber(), { cwd: state?.cwd, name: state?.renamed, claim }, true);
+    this.restoredTabs.add(s);
+    if (claim !== undefined) this.handled.add(claim);
     this.track(s);
   }
 
@@ -376,6 +427,7 @@ export class TerminalManager implements SessionHost, vscode.WebviewPanelSerializ
     const title = info.meta?.name ?? info.meta?.title ?? `Ghostty ${number}`;
     const panel = this.createPanel(title, column, preserveFocus);
     const s = new TerminalSession(this, panel, number, { cwd: info.meta?.cwd, name: info.meta?.name, claim: info.id }, true);
+    this.handled.add(info.id);
     this.track(s);
     return s;
   }

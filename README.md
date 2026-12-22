@@ -24,7 +24,16 @@ A VS Code extension that shows a Ghostty-emulated terminal in an editor tab. It 
 
 ## Building and testing
 
-Docker with BuildKit is the only requirement.
+Docker with BuildKit is the only requirement. `build.sh` runs the builds:
+
+```sh
+./build.sh              # everything, every platform: VSIXes into ./dist, native apps into ./dist/app
+./build.sh vsix --linux # just the Linux and Alpine VSIXes (faster)
+./build.sh test         # all container tests
+./build.sh --help       # the rest: app, audit, wasm, --out DIR, --no-cache
+```
+
+The same with Docker directly, and the targets `build.sh` does not cover:
 
 ```sh
 # VSIXes for linux-x64, linux-arm64, alpine-x64 and alpine-arm64, plus SHA256SUMS, into ./dist
@@ -107,19 +116,14 @@ A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflow
 
 **Each release**
 
-1. On `main`, set the new version in all five places, and refresh the lock files:
+1. On `main`, set the new version:
 
    ```sh
-   # package.json by hand (npm version would rewrite its compact layout), then its lock file:
-   sed -i '0,/"version": ".*"/s//"version": "0.3.0"/' extension/package.json
-   (cd extension && npm install --package-lock-only --ignore-scripts)
-   sed -i 's/^version = ".*"/version = "0.3.0"/' app/Cargo.toml app/browser/Cargo.toml sidecar/Cargo.toml
-   sed -i 's/^ARG BUILD_ID=.*/ARG BUILD_ID=0.3.0/' Dockerfile        # the build id in --version and the unpack directory
-   (cd sidecar && cargo update -p gty-sidecar --offline)
-   (cd app && cargo update -p gty -p gty-sidecar --offline)
-   (cd app/browser && cargo update -p gty-browser -p gty-sidecar --offline)
-   docker build --target ci .
+   ./bump-version.sh minor        # or patch, major, or X.Y.Z; --dry-run shows the changes first
+   ./build.sh test
    ```
+
+   The script sets it in `extension/package.json`, the three `Cargo.toml` files, their lock files, and the `Dockerfile`'s `BUILD_ID`s (the build id in `--version` and the unpack directory). `./bump-version.sh --check` checks that they all agree.
 
    `release.yml` checks the tag against `extension/package.json`. The Cargo versions are the app's (and browser mode's) `--version`, and both unpack their files into a directory named after it.
 2. Commit, and bring it to `publish` (a pull request from `main`, or `git push origin main:publish`). `build.yml` runs; its run page has every file as an artifact (`vsix`, `app-linux-windows`, `app-darwin`).

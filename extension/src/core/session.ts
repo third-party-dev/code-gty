@@ -85,6 +85,8 @@ export interface SessionHost {
   planLaunch(cwd: string | undefined, opts: CreateOptions, ctl?: { token?: string }): LaunchPlan;
   onSessionFocused(s: TerminalSession): void;
   onSessionClosed(s: TerminalSession): void;
+  /** The tab shows a session the daemon keeps (new or claimed): `s.id` is set. */
+  onSessionKept?(s: TerminalSession): void;
   onSequence(s: TerminalSession, seq: UnknownSequence): void;
   onStatusChanged(s: TerminalSession): void;
   /** OSC 1337 SetUserVar: a tab's variable was set (for other extensions). */
@@ -1890,6 +1892,7 @@ export class TerminalSession implements SessionListener {
       sessionId: this.spawned && this.sidecarClient?.persistent && !this.exited ? this.sessionId : undefined,
     };
     this.post({ type: 'persist', state });
+    if (state.sessionId !== undefined) this.host.onSessionKept?.(this);
   }
 
   private resolvePid(): void {

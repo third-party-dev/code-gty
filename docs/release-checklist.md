@@ -36,6 +36,7 @@ Environments: Windows x64, Windows arm64, macOS arm64, macOS x64, Remote SSH (Li
 
 - [ ] **macOS:** the shell is a login shell (`shopt login_shell` or `[[ -o login ]]`). Cmd+K clears the screen. `terminal.integrated.macOptionIsMeta` makes Option+B move back a word.
 - [ ] **Windows:** PowerShell is the default and has shell integration (cwd is tracked). Command Prompt and Git Bash profiles start. Ctrl+V pastes, and Ctrl+C copies when there is a selection.
+- [ ] **Remote SSH, connection lost for good:** open a terminal, end the server's processes on the remote (not `gty-sidecar`), wait for "Cannot reconnect. Please reload the window." and choose **Reload Window**: about 2 s after the window is back, the tab reopens with the same shell.
 - [ ] **Remote SSH and WSL:** the extension runs on the remote side (Extensions view: "Install in SSH: ..."), and the shell is the remote's.
 - [ ] **Dev Container (Alpine base image):** the alpine VSIX installs and the shell starts.
 - [ ] **code-server in Firefox and Safari:** typing, IME (Japanese input), selection, find and images work as in Chromium.
