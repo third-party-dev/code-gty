@@ -858,16 +858,31 @@ test('annotations that arrive while the snapshot history is still restored land 
   const snapshot = engine.snapshot();
   const total = engine.term.scrollbar.total;
   const page = await openTerminal({ scrollback: 100000 }, 1, false);
-  await page.evaluate((snap) => window.postMessage({ type: 'attach', snapshot: new Uint8Array(snap), cols: 80, rows: 20 }, '*'), [...snapshot]);
-  // At once, before the history is all back: "history 5" is row 5 of the screen, "history 59990" is near the bottom.
-  await annotate(page, {
-    add: [
-      { id: 1, fromBottom: total - 1 - 5, col: 0, length: 9, text: 'early' },
-      { id: 2, fromBottom: total - 1 - 59990, col: 0, length: 12, text: 'late' },
-    ],
-  });
-  // They had to wait for the history (the restore runs in slices, and 60000 lines take much longer than this round trip): held, not placed yet.
-  assert.ok(await page.evaluate(() => (window as any).__gty.term.pendingAnnotations.length > 0), 'held while the history was restored');
+  // Both messages in one go, and what is held read in the page as the annotations arrive: a round trip from here
+  // can take longer than the whole restore on a busy machine. "history 5" is row 5 of the screen, "history 59990" is near the bottom.
+  const held = await page.evaluate(
+    ({ snap, add }) =>
+      new Promise<number>((resolve) => {
+        // Added after the page's own listener, so it runs right after the page has handled the same message.
+        const onMessage = (e: MessageEvent) => {
+          if (e.data?.type !== 'annotations') return;
+          window.removeEventListener('message', onMessage);
+          resolve((window as any).__gty.term.pendingAnnotations.length);
+        };
+        window.addEventListener('message', onMessage);
+        window.postMessage({ type: 'attach', snapshot: new Uint8Array(snap), cols: 80, rows: 20 }, '*');
+        window.postMessage({ type: 'annotations', add }, '*');
+      }),
+    {
+      snap: [...snapshot],
+      add: [
+        { id: 1, fromBottom: total - 1 - 5, col: 0, length: 9, text: 'early', hidden: false },
+        { id: 2, fromBottom: total - 1 - 59990, col: 0, length: 12, text: 'late', hidden: false },
+      ],
+    },
+  );
+  // They had to wait for the history (the restore runs in slices, after the attach): held, not placed yet.
+  assert.equal(held, 1, 'held while the history was restored');
   await page.waitForFunction(() => (window as any).__gty.text().includes('prompt$'));
   // The output that follows scrolls the screen by two lines.
   await output(page, '\r\nmore\r\nmore');

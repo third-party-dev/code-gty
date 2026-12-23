@@ -83,7 +83,7 @@ Then press F5 from the `extension` folder, or start VS Code with `--extensionDev
 
 ## Continuous integration and releases
 
-GitHub Actions builds and tests everything on each push to the `publish` branch and each pull request into it, and when started by hand ([.github/workflows/build.yml](.github/workflows/build.yml)). Nothing runs for `main`: push or merge into `publish` to build.
+GitHub Actions builds and tests everything on each push to the `publish` branch and each pull request into it, and when started by hand ([.github/workflows/build.yml](.github/workflows/build.yml)). Nothing runs for `main`: push or merge into `publish` to build without releasing.
 
 | Job | Runs on | Does |
 |---|---|---|
@@ -95,7 +95,7 @@ GitHub Actions builds and tests everything on each push to the `publish` branch 
 
 The arm64 runners are free for public repositories only, so a private repository runs the x64 jobs alone.
 
-A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflows/release.yml](.github/workflows/release.yml), steps below): a **draft** GitHub release with every file, and the extension published to the VS Code Marketplace (for VS Code) and Open VSX (for VSCodium, code-server and Coder).
+Pushing a tag `vX.Y.Z` builds, tests and releases that version, from any commit; it does not need to be on `publish` ([.github/workflows/release.yml](.github/workflows/release.yml), steps below): a **draft** GitHub release with every file, and the extension published to the VS Code Marketplace (for VS Code) and Open VSX (for VSCodium, code-server and Coder).
 
 | Secret | For |
 |---|---|
@@ -109,7 +109,7 @@ A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflow
 **Once, before the first release**
 
 1. Set the real `publisher` and `repository` in `extension/package.json` (they are placeholders, see the decisions below), and create the publisher on the [VS Code Marketplace](https://marketplace.visualstudio.com/manage) and a namespace of the same name on [Open VSX](https://open-vsx.org).
-2. Create the `publish` branch: `git push origin main:publish`. Protecting it (Settings > Branches: pull requests only, the `build` checks required) makes every release go through a reviewed, green build.
+2. Optionally restrict who can push `v*` tags (Settings > Rules > Rulesets): any pushed `v*` tag starts a release, whatever branch it is on.
 3. Add the secrets from the table above (Settings > Secrets and variables > Actions). Each one is optional; without them that step is skipped.
 4. Create the `marketplace` environment (Settings > Environments) and add yourself as a required reviewer, so that publishing waits for an approval. Limiting its deployment tags to `v*` keeps anything else out.
 5. Keep the workflow files on `main` as well: GitHub only offers **Run workflow** for workflows on the default branch. Nothing on `main` runs them.
@@ -126,27 +126,25 @@ A tag `vX.Y.Z` on a commit of `publish` releases that version ([.github/workflow
    The script sets it in `extension/package.json`, the three `Cargo.toml` files, their lock files, and the `Dockerfile`'s `BUILD_ID`s (the build id in `--version` and the unpack directory). `./bump-version.sh --check` checks that they all agree.
 
    `release.yml` checks the tag against `extension/package.json`. The Cargo versions are the app's (and browser mode's) `--version`, and both unpack their files into a directory named after it.
-2. Commit, and bring it to `publish` (a pull request from `main`, or `git push origin main:publish`). `build.yml` runs; its run page has every file as an artifact (`vsix`, `app-linux-windows`, `app-darwin`).
+2. Commit and push `main`. To get the files before releasing (optional), also `git push origin main:publish`: `build.yml` runs, and its run page has every file as an artifact (`vsix`, `app-linux-windows`, `app-darwin`).
 3. Run [docs/release-checklist.md](docs/release-checklist.md) on real machines with those files.
-4. Tag the commit on `publish` and push the tag:
+4. Tag the commit and push the tag:
 
    ```sh
-   git fetch origin publish
-   git tag -a v0.3.0 -m "code-gty 0.3.0" origin/publish
+   git tag -a v0.3.0 -m "code-gty 0.3.0"
    git push origin v0.3.0
    ```
 
 5. `release.yml` then:
-   1. checks that the tagged commit is on `publish`;
-   2. builds and tests everything again;
-   3. makes a draft GitHub release of the tag, with every VSIX and app file and one `SHA256SUMS`;
-   4. waits for approval in the `marketplace` environment, then publishes the eight VSIXes to the VS Code Marketplace and Open VSX.
+   1. builds and tests everything;
+   2. checks the tag against `extension/package.json`, and makes a draft GitHub release of the tag, with every VSIX and app file and one `SHA256SUMS`;
+   3. waits for approval in the `marketplace` environment, then publishes the eight VSIXes to the VS Code Marketplace and Open VSX.
 6. Open the draft (Releases), edit the generated notes, and **Publish release**.
 7. Check the listings: install from the Extensions view in VS Code (Marketplace) and in VSCodium or code-server (Open VSX).
 
 **When something fails**
 
-- **Before the publish job:** fix it on `main`, bring it to `publish`, then delete the draft release and the tag and tag again:
+- **Before the publish job:** fix it on `main`, then delete the draft release and the tag and tag again:
 
   ```sh
   git push --delete origin v0.3.0 && git tag -d v0.3.0
