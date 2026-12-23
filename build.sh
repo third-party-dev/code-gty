@@ -59,8 +59,20 @@ build() {  # TARGET [docker build arguments]
 vsix() { build dist --build-arg "SIDECAR_TARGETS=$targets" --output "type=local,dest=$out"; }
 app() { build app-out --output "type=local,dest=$out/app"; }
 
+# Each docker build copies the source when it starts, so an edit between the
+# two would mix versions.
+source_state() {
+    git ls-files -z -co --exclude-standard -- app extension sidecar vt-wasm Dockerfile .dockerignore 2>/dev/null |
+        xargs -0 -r sha256sum 2>/dev/null || true
+}
+
 case "$what" in
-    all) vsix; app ;;
+    all)
+        before="$(source_state)"
+        vsix
+        [ "$(source_state)" = "$before" ] ||
+            die "the source changed while the VSIXes were building; run it again so the apps match them"
+        app ;;
     vsix) vsix ;;
     app) app ;;
     test) build ci --output type=cacheonly ;;
